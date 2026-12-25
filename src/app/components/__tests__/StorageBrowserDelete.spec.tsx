@@ -106,17 +106,18 @@ jest.mock('../StorageBrowser/TransferModal', () => ({
 }));
 
 /** The row of a file, or of a folder, which has no download button */
-const row = async (name: string, folder: boolean) => {
-  await screen.findAllByLabelText(`Delete ${name}`);
-  const found = screen
-    .getAllByRole('row')
-    .find(
-      (r) =>
-        within(r).queryByLabelText(`Delete ${name}`) && !within(r).queryByLabelText(`Download ${name}`) === folder,
-    );
-  if (!found) throw new Error(`No row for ${name}`);
-  return within(found);
-};
+const row = (name: string, folder: boolean) =>
+  // One retried lookup: a reload can replace the table between two queries
+  waitFor(() => {
+    const found = screen
+      .getAllByRole('row')
+      .find(
+        (r) =>
+          within(r).queryByLabelText(`Delete ${name}`) && !within(r).queryByLabelText(`Download ${name}`) === folder,
+      );
+    if (!found) throw new Error(`No row for ${name}`);
+    return within(found);
+  });
 
 const deleteOne = async (name: string, folder: boolean) => {
   await userEvent.click((await row(name, folder)).getByLabelText(`Delete ${name}`));
@@ -237,7 +238,7 @@ it('deselects what a complete list no longer has', async () => {
   await userEvent.click(screen.getByLabelText('Refresh'));
 
   expect(await screen.findByText('1 item selected')).toBeInTheDocument();
-  expect((await row('report.pdf', false)).getByRole('checkbox')).toBeChecked();
+  await waitFor(async () => expect((await row('report.pdf', false)).getByRole('checkbox')).toBeChecked());
 });
 
 it('keeps the selection if the list has more pages, and deletes all of it', async () => {
