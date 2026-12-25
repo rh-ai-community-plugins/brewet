@@ -42,7 +42,7 @@ import {
   uploadWithCleanup,
   UploadAbortedError,
 } from '../../../utils/streamHelpers';
-import { cancelSignal, uploadHooks } from '../../../utils/cancellableUploads';
+import { cancelSignal, noteMayBeStored, uploadHooks } from '../../../utils/cancellableUploads';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
 import { destinationKey, entryKey, noteWrite, StoragePath, withPaths } from '../../../utils/transferPaths';
 
@@ -580,7 +580,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           () => new Error(tooLargeMessage),
           cancelSignal(req.raw),
         );
-      } catch {
+      } catch (e) {
+        if (e instanceof UploadAbortedError) {
+          return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
+        }
         return reply.status(400).send({ error: 'Bad Request', message: 'Invalid multipart request' });
       }
 
@@ -601,6 +604,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         await uploadWithCleanup(upload);
         return reply.send({ message: 'Object uploaded successfully' });
       } catch (e) {
+        // The SDK stores the object only after reading the file to its end. An error after that can
+        // come from a retry of a request that did store it
+        if (data.file.readableEnded && !isInvalidProxyError(e)) noteMayBeStored(req.raw);
         if (data.file.truncated) {
           return reply.code(413).send({ error: 'Payload Too Large', message: tooLargeMessage });
         }

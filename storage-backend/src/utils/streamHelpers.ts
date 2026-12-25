@@ -58,7 +58,8 @@ export function sendStream(reply: FastifyReply, stream: Readable): FastifyReply 
  * early as an error event on the file, possibly before `req.file()` returns, when nobody can be
  * listening yet. So the listeners are added as soon as the parser announces the file. When the
  * client goes away it destroys the file without an error, for which `pipeline` can wait for ever
- * if only the end of the closing boundary is missing.
+ * if only the end of the closing boundary is missing. If the file was not announced yet,
+ * `req.file()` itself would never settle.
  *
  * @param cancelled - Ends the upload in the same way
  */
@@ -88,7 +89,18 @@ export async function receiveFile(
     });
     return pipe.call(raw, parser, options) as typeof parser;
   };
-  return req.file({ limits: { fileSize: maxBytes } });
+  let giveUp: () => void = () => undefined;
+  const abortedBeforeFile = new Promise<never>((_resolve, reject) => {
+    giveUp = () => reject(new UploadAbortedError());
+  });
+  raw.once('aborted', giveUp);
+  cancelled?.addEventListener('abort', giveUp);
+  try {
+    return await Promise.race([req.file({ limits: { fileSize: maxBytes } }), abortedBeforeFile]);
+  } finally {
+    raw.off('aborted', giveUp);
+    cancelled?.removeEventListener('abort', giveUp);
+  }
 }
 
 /**

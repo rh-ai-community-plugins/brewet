@@ -1,6 +1,16 @@
 import React, { Profiler } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import UploadModal from '../StorageBrowser/UploadModal';
+import { uploadQueue } from '../StorageBrowser/uploadQueue';
+
+// The queue outlives the window
+afterEach(async () => {
+  uploadQueue.cancelAll();
+  await waitFor(() => {
+    uploadQueue.clear();
+    expect(uploadQueue.getSnapshot().items).toEqual([]);
+  });
+});
 
 describe('UploadModal, when the server refuses uploads with 429', () => {
   const answer = (status: number, headers = {}) =>
@@ -342,6 +352,170 @@ describe('UploadModal', () => {
 
       announced.delete('');
       expect([...announced]).toEqual(['Uploading files.', 'Upload ended. 30 of 30 files uploaded']);
+    });
+  });
+
+  describe('when the window goes away, as when Back in the browser opens another folder', () => {
+    it('goes on, and shows the uploads in the next window', async () => {
+      answerUpload = (path) => (path === 'old/a.txt' ? undefined : json(200, {}));
+      const { unmount } = render(modal('old/'));
+      await drop('a.txt', 'b.txt');
+
+      unmount();
+      render(modal('new/'));
+      expect(screen.getByText('0 of 2 files uploaded')).toBeInTheDocument();
+      expect(row('bucket/old/a.txt')).toBeInTheDocument();
+      await drop('c.txt');
+      await act(async () => uploads[0].answer(json(200, {})));
+
+      expect(await screen.findByText('3 of 3 files uploaded')).toBeInTheDocument();
+      expect(sent()).toEqual(['old/a.txt', 'old/b.txt', 'new/c.txt']);
+      expect(cancelled).toEqual([]);
+      expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps what became of the files until the window is closed', async () => {
+      answerUpload = () => json(413, { message: 'File too large' });
+      const { unmount } = render(modal(''));
+      await drop('a.txt');
+      await screen.findByText('File too large');
+
+      unmount();
+      render(modal(''));
+      expect(screen.getByText('File too large')).toBeInTheDocument();
+      fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]);
+
+      expect(screen.queryByText('File too large')).not.toBeInTheDocument();
+    });
+  });
+
+  it('asks before the page is closed, but only during an upload', async () => {
+    const isAsked = () => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    answerUpload = () => undefined;
+    render(modal(''));
+    expect(isAsked()).toBe(false);
+
+    await drop('a.txt');
+    expect(isAsked()).toBe(true);
+
+    await act(async () => uploads[0].answer(json(200, {})));
+    expect(isAsked()).toBe(false);
+  });
+
+  it('keeps an uploaded file on the list when it is added again', async () => {
+    render(modal(''));
+    await drop('a.txt');
+    await screen.findByText('1 of 1 files uploaded');
+
+    await drop('a.txt');
+
+    expect(await screen.findByText('2 of 2 files uploaded')).toBeInTheDocument();
+    expect(screen.getAllByText('a.txt')).toHaveLength(2);
+  });
+
+  it('does not wait for ever for an answer about a cancelled file', async () => {
+    jest.useFakeTimers();
+    try {
+      answerUpload = () => undefined;
+      const { fetch } = global;
+      global.fetch = ((input: string, init: RequestInit) =>
+        init.method === 'DELETE'
+          ? new Promise((_resolve, reject) => {
+              init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+            })
+          : fetch(input, init)) as typeof global.fetch;
+      render(modal(''));
+      await drop('a.txt');
+      await click('Cancel Upload');
+
+      await act(() => jest.advanceTimersByTimeAsync(14_500));
+      expect(row('a.txt')).toHaveTextContent('Cancelling');
+
+      await act(() => jest.advanceTimersByTimeAsync(1_000));
+      expect(row('a.txt')).toHaveTextContent('may have been stored');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  describe('when an upload ends with an error that leaves open what became of the file', () => {
+    it.each([
+      ['a server error', () => json(502, { error: 'Proxy error' }), 'Proxy error'],
+      ['a broken connection', () => Promise.reject(new TypeError('Failed to fetch')), 'Failed to fetch'],
+    ])('asks the storage backend after %s', async (_label, answer, reason) => {
+      answerUpload = () => undefined;
+      render(modal(''));
+
+      for (const [stored, message] of [
+        [true, 'Stored, although the upload ended with an error'],
+        [false, reason],
+        [null, `${reason}. It may have been stored: check the file list`],
+      ]) {
+        answerCancel = () => Promise.resolve(json(200, { stored }));
+        const name = `${stored}.txt`;
+        await drop(name);
+        await act(async () => uploads[uploads.length - 1].answer(answer() as Response));
+        await waitFor(() => expect(within(row(name) as HTMLElement).getByText(message as string)).toBeInTheDocument());
+      }
+      expect(screen.getByText('1 of 3 files uploaded')).toBeInTheDocument();
+    });
+
+    it('does not ask after a refusal', async () => {
+      answerUpload = () => json(413, { message: 'File too large' });
+      render(modal(''));
+
+      await drop('a.txt');
+
+      expect(await screen.findByText('File too large')).toBeInTheDocument();
+      expect(cancelled).toEqual([]);
+    });
+  });
+
+  describe('keeps the focus in the window', () => {
+    const focusButton = (name: string) => {
+      const button = screen.getByRole('button', { name });
+      act(() => button.focus());
+      return button;
+    };
+    const heading = () => screen.getByRole('heading', { name: 'Upload files' });
+
+    it('when rows are removed', async () => {
+      render(modal(''));
+      await drop('a.txt', 'b.txt', 'c.txt');
+      await screen.findByText('3 of 3 files uploaded');
+
+      focusButton('Remove b.txt from list');
+      await click('Remove b.txt from list');
+      expect(screen.getByRole('button', { name: 'Remove c.txt from list' })).toHaveFocus();
+      await click('Remove c.txt from list');
+      expect(screen.getByRole('button', { name: 'Remove a.txt from list' })).toHaveFocus();
+      await click('Remove a.txt from list');
+      expect(heading()).toHaveFocus();
+    });
+
+    it('when the row is no longer among those that are drawn', async () => {
+      answerUpload = () => undefined;
+      render(modal(''));
+      await drop(...names(101));
+      // The files that are done go to the end of the list
+      await screen.findByRole('button', { name: 'Cancel f0.txt' });
+      focusButton('Cancel f0.txt');
+
+      await act(async () => uploads[0].answer(json(200, {})));
+
+      await waitFor(() => expect(screen.queryByText('f0.txt')).not.toBeInTheDocument());
+      expect(screen.getByRole('list', { name: 'Upload status' })).toContainElement(document.activeElement as HTMLElement);
+    });
+
+    it('when the button to cancel goes away', async () => {
+      answerUpload = () => undefined;
+      render(modal(''));
+      await drop('a.txt');
+      focusButton('Cancel Upload');
+
+      await act(async () => uploads[0].answer(json(200, {})));
+
+      await waitFor(() => expect(heading()).toHaveFocus());
     });
   });
 });

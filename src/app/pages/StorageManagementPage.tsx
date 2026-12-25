@@ -34,6 +34,7 @@ import { CloudIcon, FolderIcon, SyncIcon, TrashIcon, PlusCircleIcon } from '@pat
 import { useNavigate } from 'react-router-dom';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerRequired } from '~/app/components/ContainerRequired';
+import { useRetryFocus } from '~/app/hooks/useRetryFocus';
 import { storageService } from '~/app/services/storageService';
 import type { StorageLocation } from '~/app/types/storage';
 
@@ -117,6 +118,11 @@ const StorageManagementContent: React.FC = () => {
     loadData(false, controller.signal);
     return () => controller.abort();
   }, [loadData]);
+
+  const refreshButtonRef = useRef<HTMLButtonElement>(null);
+  // After an error there is no table that could stay on the screen meanwhile
+  const reload = useCallback(() => loadData(!error), [loadData, error]);
+  const { retryButtonRef, handleRetry } = useRetryFocus(reload, refreshButtonRef);
 
   const s3BucketNames = useMemo(
     () => locations.filter((l) => l.type === 's3').map((l) => l.name),
@@ -219,7 +225,7 @@ const StorageManagementContent: React.FC = () => {
         title="Error loading storage locations"
         isInline
         actionLinks={
-          <Button variant="link" isInline onClick={() => loadData()}>
+          <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
             Retry
           </Button>
         }
@@ -237,7 +243,7 @@ const StorageManagementContent: React.FC = () => {
           title="Could not load all storage locations"
           isInline
           actionLinks={
-            <Button variant="link" isInline onClick={() => loadData(true)}>
+            <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
               Retry
             </Button>
           }
@@ -270,6 +276,7 @@ const StorageManagementContent: React.FC = () => {
           </ToolbarItem>
           <ToolbarItem>
             <Button
+              ref={refreshButtonRef}
               variant="plain"
               icon={<SyncIcon />}
               onClick={() => loadData(true)}

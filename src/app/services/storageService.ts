@@ -146,7 +146,7 @@ class StorageService {
 
     const failure = [bucketsResult, localResult].find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failure) {
-      if (locations.length === 0) throw failure.reason;
+      if (locations.length === 0 && !s3Connected) throw failure.reason;
       const error = failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
       return { locations, s3Connected, error };
     }

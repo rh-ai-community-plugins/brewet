@@ -23,7 +23,7 @@ import {
 } from '../../../utils/localStorage';
 import { formatFileSize, getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
-import { cancelSignal, uploadHooks } from '../../../utils/cancellableUploads';
+import { cancelSignal, noteMayBeStored, uploadHooks } from '../../../utils/cancellableUploads';
 import { receiveFile, sendStream, UploadAbortedError } from '../../../utils/streamHelpers';
 
 function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
@@ -162,7 +162,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           () => new StorageError(`File too large: the maximum upload size is ${formatFileSize(maxSize)}`),
           cancelSignal(req.raw),
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof UploadAbortedError) throw error;
         return reply.code(400).send({ error: 'Bad Request', message: 'No file provided' });
       }
 
@@ -188,6 +189,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       let published;
       try {
         await pipeline(data.file, createWriteStream(tempPath, { flags: 'wx' }));
+        noteMayBeStored(req.raw);
         published = await publishNewFile(tempPath, absolutePath);
       } finally {
         await fs.rm(tempPath, { force: true }).catch((err) => {

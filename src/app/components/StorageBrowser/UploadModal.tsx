@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useMemo, useState } from 'react';
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Button,
   Modal,
@@ -11,8 +11,8 @@ import {
   MultipleFileUploadStatusItem,
 } from '@patternfly/react-core';
 import { UploadIcon } from '@patternfly/react-icons';
-import { isActive, useUploadQueue } from './useUploadQueue';
-import type { NewUpload, UploadItem, UploadStatus } from './useUploadQueue';
+import { isActive, useUploadQueue } from './uploadQueue';
+import type { NewUpload, UploadItem, UploadStatus } from './uploadQueue';
 import type { StorageLocation } from '~/app/types/storage';
 
 /** Drawing thousands of rows takes seconds and would slow the uploads down. */
@@ -50,13 +50,19 @@ const ignoreFile = () => undefined;
 // By default, each row announces its progress. With many files this never ends: see the summary.
 const announceNothing = () => '';
 
-const UploadRow = memo(({ item, onRemove }: { item: UploadItem; onRemove: (id: number) => void }) => (
+interface UploadRowProps {
+  item: UploadItem;
+  name: string;
+  onRemove: (id: number) => void;
+}
+
+const UploadRow = memo(({ item, name, onRemove }: UploadRowProps) => (
   <MultipleFileUploadStatusItem
     file={item.file}
-    fileName={item.relativePath}
+    fileName={name}
     onClearClick={() => onRemove(item.id)}
     buttonAriaLabel={
-      item.status === 'uploading' ? `Cancel ${item.relativePath}` : `Remove ${item.relativePath} from list`
+      item.status === 'uploading' ? `Cancel ${name}` : `Remove ${name} from list`
     }
     customFileHandler={ignoreFile}
     progressValue={item.status === 'done' || item.status === 'error' ? 100 : 0}
@@ -67,10 +73,48 @@ const UploadRow = memo(({ item, onRemove }: { item: UploadItem; onRemove: (id: n
 ));
 UploadRow.displayName = 'UploadRow';
 
+/**
+ * Keeps the focus in the window when the focused element goes away with its row or button: it
+ * moves to the row that is now in the same place, or else to the fallback.
+ */
+function useKeptFocus(fallbackRef: React.RefObject<HTMLElement>) {
+  const focusedRef = useRef<{ element: HTMLElement; rowIndex: number } | null>(null);
+  const listRef = useRef<HTMLElement | null>(null);
+
+  const remember = (element: HTMLElement) => {
+    const row = element.closest('li');
+    listRef.current = element.closest('ul');
+    focusedRef.current = { element, rowIndex: row?.parentElement ? [...row.parentElement.children].indexOf(row) : -1 };
+  };
+
+  // After every render: any of them can remove the element
+  useLayoutEffect(() => {
+    const focused = focusedRef.current;
+    if (!focused) return;
+    if (focused.element.isConnected) {
+      if (document.activeElement === focused.element) remember(focused.element);
+      return;
+    }
+    focusedRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const rows = listRef.current?.isConnected && focused.rowIndex >= 0 ? listRef.current.children : [];
+    const row = rows[Math.min(focused.rowIndex, rows.length - 1)];
+    (row?.querySelector<HTMLElement>('button') ?? fallbackRef.current)?.focus();
+  });
+
+  return {
+    onFocus: (event: React.FocusEvent<HTMLElement>) => remember(event.target),
+    onBlur: () => {
+      focusedRef.current = null;
+    },
+  };
+}
+
 interface UploadModalProps {
   isOpen: boolean;
   namespace: string;
-  location: StorageLocation;
+  /** Without one, there is nowhere to upload to, but uploads from before are still shown. */
+  location: StorageLocation | null;
   currentPath: string;
   onClose: () => void;
   onComplete: () => void;
@@ -84,11 +128,14 @@ const UploadModal: React.FC<UploadModalProps> = ({
   onClose,
   onComplete,
 }) => {
-  const { items, isWaiting, add, cancelAll, remove } = useUploadQueue(onComplete);
+  const { items, isWaiting, add, cancelAll, remove, clear } = useUploadQueue(onComplete);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const focusHandlers = useKeptFocus(titleRef);
   const [rowLimit, setRowLimit] = useState(ROWS_STEP);
 
   const handleFileDrop = useCallback(
     (_event: unknown, droppedFiles: File[]) => {
+      if (!location) return;
       const uploads: NewUpload[] = droppedFiles.map((file) => {
         const webkitPath = (file as { webkitRelativePath?: string }).webkitRelativePath;
         const directPath = (file as { path?: string }).path;
@@ -105,6 +152,13 @@ const UploadModal: React.FC<UploadModalProps> = ({
     },
     [namespace, location, currentPath, add],
   );
+
+  /** With the folder, if the file goes to another one than files that are added now. */
+  const getName = ({ target, relativePath }: UploadItem): string => {
+    if (target.namespace !== namespace) return `${target.namespace}: ${target.location.name}/${target.path}`;
+    const isHere = target.location.id === location?.id && target.path === `${currentPath}${relativePath}`;
+    return isHere ? relativePath : `${target.location.name}/${target.path}`;
+  };
 
   const counts = useMemo(() => {
     const result: Record<UploadStatus, number> = {
@@ -142,74 +196,84 @@ const UploadModal: React.FC<UploadModalProps> = ({
 
   const handleModalClose = useCallback(() => {
     if (isUploading) return;
+    clear();
     onClose();
     onComplete();
-  }, [isUploading, onClose, onComplete]);
+  }, [isUploading, clear, onClose, onComplete]);
 
   return (
-    <Modal
-      isOpen={isOpen}
-      onClose={handleModalClose}
-      aria-label="Upload files"
-      variant="medium"
-    >
-      <ModalHeader title="Upload files" />
-      <ModalBody>
-        <div role="status" className="pf-v6-screen-reader">
-          {announcement}
-        </div>
-        <MultipleFileUpload
-          onFileDrop={handleFileDrop}
-          isHorizontal={false}
-          dropzoneProps={{ noClick: false }}
-        >
-          <MultipleFileUploadMain
-            titleIcon={<UploadIcon />}
-            titleText="Drag and drop files or folders here, or click to browse."
-          />
-          {items.length > 0 && (
-            <MultipleFileUploadStatus
-              statusToggleText={summary}
-              statusToggleIcon={
-                isUploading ? 'inProgress' : counts.done === items.length ? 'success' : 'danger'
-              }
-              aria-label="Upload status"
-            >
-              {rows.map((item) => (
-                <UploadRow key={item.id} item={item} onRemove={remove} />
-              ))}
-              {hiddenCount > 0 && (
-                <li>
-                  and {hiddenCount.toLocaleString('en-US')} more.
-                  {counts.error > 0 && ` Failed: ${counts.error.toLocaleString('en-US')}, listed first.`}{' '}
-                  <Button variant="link" isInline onClick={() => setRowLimit((limit) => limit + ROWS_STEP)}>
-                    Show more
-                  </Button>
-                </li>
-              )}
-            </MultipleFileUploadStatus>
-          )}
-        </MultipleFileUpload>
-      </ModalBody>
-      <ModalFooter>
-        {isUploading && (
-          <Button
-            variant="danger"
-            onClick={cancelAll}
-            isDisabled={counts.cancelling > 0 && counts.pending === 0}
+    // Events come up from the window, although it is drawn elsewhere
+    <div {...focusHandlers}>
+      <Modal
+        isOpen={isOpen}
+        onClose={handleModalClose}
+        aria-label="Upload files"
+        variant="medium"
+      >
+        <ModalHeader>
+          <h1 ref={titleRef} tabIndex={-1} className="pf-v6-c-modal-box__title">
+            Upload files
+          </h1>
+        </ModalHeader>
+        <ModalBody>
+          <div role="status" className="pf-v6-screen-reader">
+            {announcement}
+          </div>
+          <MultipleFileUpload
+            onFileDrop={handleFileDrop}
+            isHorizontal={false}
+            dropzoneProps={{ noClick: false, disabled: !location }}
           >
-            Cancel Upload
+            {location && (
+              <MultipleFileUploadMain
+                titleIcon={<UploadIcon />}
+                titleText="Drag and drop files or folders here, or click to browse."
+              />
+            )}
+            {items.length > 0 && (
+              <MultipleFileUploadStatus
+                statusToggleText={summary}
+                statusToggleIcon={
+                  isUploading ? 'inProgress' : counts.done === items.length ? 'success' : 'danger'
+                }
+                aria-label="Upload status"
+              >
+                {rows.map((item) => (
+                  <UploadRow key={item.id} item={item} name={getName(item)} onRemove={remove} />
+                ))}
+                {hiddenCount > 0 && (
+                  <li>
+                    and {hiddenCount.toLocaleString('en-US')} more.
+                    {counts.error > 0 && ` Failed: ${counts.error.toLocaleString('en-US')}, listed first.`}{' '}
+                    <Button variant="link" isInline onClick={() => setRowLimit((limit) => limit + ROWS_STEP)}>
+                      Show more
+                    </Button>
+                  </li>
+                )}
+              </MultipleFileUploadStatus>
+            )}
+          </MultipleFileUpload>
+        </ModalBody>
+        <ModalFooter>
+          {isUploading && (
+            <Button
+              variant="danger"
+              onClick={cancelAll}
+              isAriaDisabled={counts.cancelling > 0 && counts.pending === 0}
+            >
+              Cancel Upload
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            onClick={handleModalClose}
+            isDisabled={isUploading}
+          >
+            Close
           </Button>
-        )}
-        <Button
-          variant="primary"
-          onClick={handleModalClose}
-          isDisabled={isUploading}
-        >
-          Close
-        </Button>
-      </ModalFooter>
-    </Modal>
+        </ModalFooter>
+      </Modal>
+    </div>
   );
 };
 

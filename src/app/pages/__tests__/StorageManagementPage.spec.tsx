@@ -142,6 +142,19 @@ describe('StorageManagementPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.queryByText('Too many requests')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toHaveFocus());
+  });
+
+  it('should allow to create the first bucket when the PVCs cannot be loaded', async () => {
+    mockStorageService.getLocations.mockResolvedValue({
+      locations: [],
+      s3Connected: true,
+      error: 'Too many requests',
+    });
+    render(<StorageManagementPage />);
+
+    expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create Bucket' })).toBeEnabled();
   });
 
   it('should show delete button only for S3 locations', async () => {

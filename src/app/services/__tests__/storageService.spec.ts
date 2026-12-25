@@ -144,11 +144,21 @@ describe('storageService', () => {
     it.each([
       ['both requests', refusal, refusal],
       ['the request for buckets', refusal, { locations: [] }],
-      ['the request for PVCs', { buckets: [], s3Connected: true }, refusal],
+      ['the request for PVCs', { buckets: [], s3Connected: false }, refusal],
     ])('rejects when %s failed and there is nothing to show', async (_label, buckets, local) => {
       answer(buckets, local);
 
       await expect(storageService.getLocations('test-ns')).rejects.toBe(refusal);
+    });
+
+    it('tells that S3 is connected, so that a bucket can be created', async () => {
+      answer({ buckets: [], s3Connected: true }, refusal);
+
+      expect(await storageService.getLocations('test-ns')).toEqual({
+        locations: [],
+        s3Connected: true,
+        error: 'Too many requests',
+      });
     });
 
     it('says why some locations are missing, and asks again the next time', async () => {

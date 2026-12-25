@@ -17,6 +17,7 @@ import {
 import { useNavigate, useParams } from 'react-router-dom';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { storageService } from '~/app/services/storageService';
+import { useRetryFocus } from '~/app/hooks/useRetryFocus';
 import { base64Encode, base64Decode } from '~/app/utils/encoding';
 import DocumentRenderer from './DocumentRenderer';
 import HuggingFaceImportModal from './HuggingFaceImportModal';
@@ -25,6 +26,7 @@ import DeleteConfirmationModal from './DeleteConfirmationModal';
 import CreateFolderModal from './CreateFolderModal';
 import BulkDeleteConfirmationModal from './BulkDeleteConfirmationModal';
 import UploadModal from './UploadModal';
+import { uploadQueue } from './uploadQueue';
 import FileTable from './FileTable';
 import LocationToolbar from './LocationToolbar';
 import StorageBrowserToolbar from './StorageBrowserToolbar';
@@ -33,6 +35,9 @@ import { useFileList } from './useFileList';
 import { fromSelectionKey, selectionKey } from './selectionKey';
 import type { FileInfo } from '~/app/types/storage';
 import './StorageBrowser.css';
+
+/** Uploads go on when Back in the browser opens another folder or page. */
+const hasUploads = (): boolean => uploadQueue.getSnapshot().items.length > 0;
 
 const StorageBrowser: React.FC = () => {
   const { selectedProject } = useBrewetContext();
@@ -94,7 +99,7 @@ const StorageBrowser: React.FC = () => {
   const [deleteTarget, setDeleteTarget] = useState<FileInfo | null>(null);
   const [isCreateFolderOpen, setIsCreateFolderOpen] = useState(false);
   const [isBulkDeleteOpen, setIsBulkDeleteOpen] = useState(false);
-  const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [isUploadModalOpen, setIsUploadModalOpen] = useState(hasUploads);
   const [isHfImportOpen, setIsHfImportOpen] = useState(false);
   const [isTransferOpen, setIsTransferOpen] = useState(false);
 
@@ -247,9 +252,10 @@ const StorageBrowser: React.FC = () => {
 
   // Refresh
   const handleRefresh = useCallback(() => {
-    void refreshLocations();
     reloadFiles();
+    return refreshLocations();
   }, [refreshLocations, reloadFiles]);
+  const { retryButtonRef, handleRetry } = useRetryFocus(handleRefresh, fileListRef);
 
   if (locationsLoading) {
     return (
@@ -269,9 +275,16 @@ const StorageBrowser: React.FC = () => {
       }
       isInline
       actionLinks={
-        <Button variant="link" isInline onClick={handleRefresh}>
-          Retry
-        </Button>
+        <>
+          {locations.length === 0 && s3Connected && (
+            <Button variant="link" isInline onClick={() => navigate('/brewet/storage/manage')}>
+              Go to Storage Management
+            </Button>
+          )}
+          <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
+            Retry
+          </Button>
+        </>
       }
     >
       {locationsError}
@@ -293,7 +306,7 @@ const StorageBrowser: React.FC = () => {
                 Go to Storage Management
               </Button>
             )}
-            <Button variant="link" isInline onClick={handleRefresh}>
+            <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
               Refresh
             </Button>
           </>
@@ -488,7 +501,7 @@ const StorageBrowser: React.FC = () => {
       )}
 
       {/* Upload modal */}
-      {isUploadModalOpen && selectedLocation && selectedProject && (
+      {isUploadModalOpen && selectedProject && (
         <UploadModal
           isOpen={isUploadModalOpen}
           namespace={selectedProject}
