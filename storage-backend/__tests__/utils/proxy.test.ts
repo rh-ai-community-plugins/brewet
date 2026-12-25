@@ -1,4 +1,6 @@
-import { proxiesFor, s3Url, shouldBypassProxy, withoutCredentials } from '../../src/utils/proxy';
+import { HttpProxyAgent } from 'http-proxy-agent';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { INVALID_PROXY, isValidProxy, proxyAgentFor, s3Url, shouldBypassProxy } from '../../src/utils/proxy';
 
 describe('shouldBypassProxy', () => {
   const original = process.env.no_proxy;
@@ -45,6 +47,8 @@ describe('shouldBypassProxy', () => {
     'http://minio.my-project',
     'http://minio.my-project.svc.example.com',
     'http://svc.example.com',
+    'http://a.evilsvc',
+    'http://minio.my-project.svc.cluster.local.example.com',
     'http://badcluster.local',
     'http://cluster.local.example.com',
     'not a url',
@@ -101,32 +105,63 @@ describe('shouldBypassProxy', () => {
     expect(shouldBypassProxy('http://other.test', 'upper.test')).toBe(false);
   });
 
-  it('empties both proxies for a bypassed URL only', () => {
+  it('gives the agent of the proxy, or none for a bypassed URL', () => {
     const proxies = { httpProxy: 'http://a:1', httpsProxy: 'http://b:2' };
-    expect(proxiesFor('http://localhost:9000', proxies)).toEqual({ httpProxy: '', httpsProxy: '' });
-    expect(proxiesFor('https://example.com', { ...proxies, noProxy: 'example.com' })).toEqual({
-      httpProxy: '',
-      httpsProxy: '',
-    });
-    expect(proxiesFor('https://example.com', proxies)).toEqual(proxies);
+    const http = proxyAgentFor('http://example.com', proxies);
+    const https = proxyAgentFor('HTTPS://example.com', proxies);
+    expect(http).toBeInstanceOf(HttpProxyAgent);
+    expect(http!.proxy.host).toBe('a:1');
+    expect(https).toBeInstanceOf(HttpsProxyAgent);
+    expect(https!.proxy.host).toBe('b:2');
+
+    expect(proxyAgentFor('http://localhost:9000', proxies)).toBeUndefined();
+    expect(proxyAgentFor('https://example.com', { ...proxies, noProxy: 'example.com' })).toBeUndefined();
+    expect(proxyAgentFor('https://example.com', { ...proxies, httpsProxy: '' })).toBeUndefined();
+  });
+
+  it('refuses an invalid address only for the requests that need it', () => {
+    const proxies = { httpProxy: 'http://u:p@host:99999', httpsProxy: 'http://b:2', noProxy: 'exempt.test' };
+    expect(() => proxyAgentFor('http://example.com', proxies)).toThrow(new Error(INVALID_PROXY));
+    expect(proxyAgentFor('https://example.com', proxies)).toBeDefined();
+    expect(proxyAgentFor('http://exempt.test', proxies)).toBeUndefined();
+    expect(proxyAgentFor('http://minio:9000', proxies)).toBeUndefined();
   });
 });
 
+describe('isValidProxy', () => {
+  it.each(['', 'http://proxy:8080', 'https://user:p%40ss@proxy', 'http://[fd00::1]:3128/'])('accepts "%s"', (a) => {
+    expect(isValidProxy(a)).toBe(true);
+  });
+
+  it.each(['proxy', 'proxy:8080', 'socks5://proxy:1080', 'http://', 'http://u:p@host:99999', 'http://us3r:s3cr3t', 'http://u:100%@proxy'])(
+    'refuses "%s"',
+    (a) => expect(isValidProxy(a)).toBe(false),
+  );
+});
+
 describe('s3Url', () => {
+  const NAMES = ['AWS_ENDPOINT_URL', 'AWS_ENDPOINT_URL_S3'];
+  const original = NAMES.map((name) => process.env[name]);
+
+  beforeEach(() => NAMES.forEach((name) => delete process.env[name]));
+  afterAll(() =>
+    NAMES.forEach((name, i) => {
+      if (original[i] === undefined) delete process.env[name];
+      else process.env[name] = original[i];
+    }),
+  );
+
+  it('is that of the variables of the SDK, if there is no endpoint', () => {
+    process.env.AWS_ENDPOINT_URL = 'http://all:1';
+    expect(s3Url('', 'us-east-1')).toBe('http://all:1');
+    process.env.AWS_ENDPOINT_URL_S3 = 'http://s3:2';
+    expect(s3Url('', 'us-east-1')).toBe('http://s3:2');
+    expect(s3Url('http://minio:9000', 'us-east-1')).toBe('http://minio:9000');
+  });
+
   it('is the endpoint, or the one of AWS if there is none', () => {
     expect(s3Url('http://minio:9000', 'us-east-1')).toBe('http://minio:9000');
     expect(s3Url('', 'eu-west-1')).toBe('https://s3.eu-west-1.amazonaws.com');
     expect(s3Url('', 'cn-north-1')).toBe('https://s3.cn-north-1.amazonaws.com.cn');
-  });
-});
-
-describe('withoutCredentials', () => {
-  it.each([
-    ['http://proxy:8080', 'http://proxy:8080'],
-    ['http://user:pass@proxy:8080', 'proxy:8080'],
-    ['http://token@proxy:8080', 'proxy:8080'],
-    ['http://user:p@ss/w@proxy:99999', 'proxy:99999'],
-  ])('%s is logged as %s', (proxy, expected) => {
-    expect(withoutCredentials(proxy)).toBe(expected);
   });
 });

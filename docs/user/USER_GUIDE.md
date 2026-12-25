@@ -323,6 +323,8 @@ Configure HTTP/HTTPS proxies for outbound connections (S3, HuggingFace):
 - **No Proxy** — Hosts to reach directly, without the proxy.
 - **Test URL** — A URL to test proxy connectivity against (only used for the test, not saved). The test always goes through the proxy, even if **No Proxy** lists the host.
 
+Both addresses must be `http://` or `https://` URLs, such as `http://proxy:8080`. Percent-encode special characters in a user name or password. Other addresses cannot be saved. If the Secret already holds one, the requests that need that proxy fail with "The proxy address is not valid" until you correct it here; hosts reached directly keep working.
+
 These are always reached directly, so they need no entry in **No Proxy**:
 
 - `localhost`, `127.0.0.0/8`, and `::1`.

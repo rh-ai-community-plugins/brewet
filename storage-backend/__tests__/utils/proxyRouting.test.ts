@@ -182,20 +182,59 @@ describe('S3 client', () => {
     expect(served).toHaveLength(4);
   });
 
-  it('applies the list to AWS, used without an endpoint', async () => {
-    config.updateProxyConfig('', proxyUrl);
+  it('applies the list to the endpoint of the SDK variable, used without one of our own', async () => {
+    process.env.AWS_ENDPOINT_URL = `http://s3.example.test:${port}`;
+    try {
+      useEndpoint('');
+      config.updateProxyConfig(proxyUrl, proxyUrl);
+      await listBuckets();
+      expect(proxied).toHaveLength(1);
+      config.updateProxyConfig(proxyUrl, proxyUrl, '.example.test');
+      await listBuckets();
+      expect(proxied).toHaveLength(1);
+      expect(served).toHaveLength(2);
+    } finally {
+      delete process.env.AWS_ENDPOINT_URL;
+    }
+  });
+});
+
+describe('AWS, used without an endpoint', () => {
+  const AWS = 's3.us-east-1.amazonaws.com:443';
+  const clients: [string, () => Promise<unknown>][] = [
+    ['S3 client', () => listBuckets().catch((): void => undefined)],
+    [
+      'test-s3',
+      () =>
+        app.inject({
+          method: 'POST',
+          url: '/settings/test-s3',
+          payload: { accessKeyId: 'k', secretAccessKey: 's', region: 'us-east-1', endpoint: '' },
+        }),
+    ],
+  ];
+
+  it.each(clients)('%s: through the proxy, or directly if in NO_PROXY', async (_name, send) => {
+    // Direct HTTPS connections go to the recording server, without TLS. Proxy agents are not affected
+    const direct: string[] = [];
+    jest.spyOn(https.Agent.prototype as any, 'createConnection').mockImplementation((options: any) => {
+      direct.push(`${options.host}:${options.port}`);
+      return net.connect(port, '127.0.0.1');
+    });
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
     useEndpoint('');
-    await expect(listBuckets()).rejects.toBeDefined();
-    expect(proxied).toContain('CONNECT s3.us-east-1.amazonaws.com:443');
-    expect(resolved).toEqual([]);
+    config.updateProxyConfig('', proxyUrl);
+    await send();
+    expect(proxied).toContain(`CONNECT ${AWS}`);
+    expect(direct).toEqual([]);
 
     proxied.length = 0;
     config.updateProxyConfig('', proxyUrl, '.amazonaws.com');
-    // Port 443 of this machine: refused, or not TLS that the client trusts
-    await expect(listBuckets()).rejects.toBeDefined();
+    await send();
     expect(proxied).toEqual([]);
-    expect(resolved).toContain('s3.us-east-1.amazonaws.com');
-  }, 30000);
+    expect(direct).toEqual([AWS]);
+    expect(served).toHaveLength(1);
+  });
 });
 
 describe('settings routes', () => {
@@ -327,21 +366,6 @@ describe('Hugging Face', () => {
     expect(served.slice(0, 4)).toEqual(hops);
     expect(proxied).toEqual(expectedAtProxy);
   });
-
-  it('never logs the user name or password of a proxy address that is refused', async () => {
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    jest.spyOn(transferQueue, 'queueJob').mockReturnValue('job');
-    const bad = 'http://someone:s3cret@proxy.example.test:99999';
-    config.updateProxyConfig(bad, bad);
-    redirectHuggingFace(`http://cdn.example.test:${port}/json`);
-
-    await importModel();
-
-    const logged = warn.mock.calls.map((args) => args.join(' ')).join('\n');
-    expect(logged).toContain('proxy.example.test:99999');
-    expect(warn).toHaveBeenCalledTimes(2);
-    expect(logged).not.toMatch(/someone|s3cret/);
-  });
 });
 
 describe('redirects of the Hugging Face token test', () => {
@@ -365,4 +389,121 @@ describe('redirects of the Hugging Face token test', () => {
     // The first request got the agent of https://huggingface.co, which does not apply to http
     expect(proxied).toEqual([`GET ${external}/json`]);
   });
+});
+
+describe('with a proxy address that is not valid', () => {
+  const BAD = 'http://us3r:s3cr3t@proxy.example.test:99999';
+  const MESSAGE = 'The proxy address is not valid';
+  const s3Settings = (host: string) => ({
+    accessKeyId: 'k',
+    secretAccessKey: 's',
+    region: 'us-east-1',
+    endpoint: `http://${host}:${port}`,
+  });
+  let logged: jest.SpyInstance[];
+
+  beforeEach(() => {
+    logged = (['log', 'warn', 'error'] as const).map((name) =>
+      jest.spyOn(console, name).mockImplementation(() => undefined),
+    );
+  });
+
+  afterEach(() => {
+    // No part of the address is logged
+    expect(JSON.stringify(logged.map((spy) => spy.mock.calls))).not.toMatch(/us3r|s3cr3t/);
+  });
+
+  it('starts, fails the requests that need the proxy, and works once corrected', async () => {
+    Object.assign(process.env, { HTTP_PROXY: BAD, HTTPS_PROXY: BAD, AWS_ACCESS_KEY_ID: 'k' });
+    process.env.AWS_S3_ENDPOINT = `http://s3.example.test:${port}`;
+    const fresh = Fastify();
+    let freshConfig!: typeof config;
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    jest.isolateModules(() => {
+      freshConfig = require('../../src/utils/config');
+      fresh.register(require('../../src/routes/api/settings/index').default, { prefix: '/settings' });
+      fresh.register(require('../../src/routes/api/buckets/index').default, { prefix: '/buckets' });
+    });
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    delete process.env.AWS_S3_ENDPOINT;
+    const buckets = () => fresh.inject({ method: 'GET', url: '/buckets' });
+
+    const failed = await buckets();
+    expect(failed.statusCode).toBe(500);
+    expect(failed.json()).toEqual({ error: 'InvalidProxy', message: MESSAGE });
+    expect([...served, ...proxied]).toEqual([]);
+
+    await fresh.inject({ method: 'PUT', url: '/settings/s3', payload: s3Settings('minio.ns.svc') });
+    expect((await buckets()).statusCode).toBe(200);
+    expect(proxied).toEqual([]);
+
+    await fresh.inject({ method: 'PUT', url: '/settings/s3', payload: s3Settings('s3.example.test') });
+    await fresh.inject({ method: 'PUT', url: '/settings/proxy', payload: { httpProxy: proxyUrl } });
+    expect((await buckets()).statusCode).toBe(200);
+    expect(proxied.length).toBeGreaterThan(0);
+
+    freshConfig.getS3Config().s3Client.destroy();
+    await fresh.close();
+  });
+
+  it.each([
+    ['test-s3', '/settings/test-s3', () => s3Settings('s3.example.test')],
+    ['test-huggingface', '/settings/test-huggingface', () => ({ hfToken: 't' })],
+    ['import', '/objects/huggingface-import', () => ({ modelId: 'o/m', bucketName: 'bucket', destinationType: 's3' })],
+  ])('%s fails and says why, without sending anything', async (_name, url, payload) => {
+    config.updateProxyConfig(BAD, BAD);
+
+    const response = await app.inject({ method: 'POST', url, payload: payload() });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.json().message).toContain(MESSAGE);
+    expect(response.payload).not.toMatch(/us3r|s3cr3t/);
+    expect([...served, ...proxied, ...resolved]).toEqual([]);
+  });
+
+  it('test-huggingface says why when only a redirect needs the proxy', async () => {
+    redirects.set('/a', `http://cdn.example.test:${port}/b`);
+    config.updateProxyConfig(BAD, '');
+    const { get } = axios;
+    jest.spyOn(axios, 'get').mockImplementation((_url, options) => get(`http://minio.ns.svc:${port}/a`, options));
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/settings/test-huggingface',
+      payload: { hfToken: 't' },
+    });
+
+    expect(response.json()).toEqual({ error: 'InvalidProxy', message: MESSAGE });
+    expect(served).toHaveLength(1);
+  });
+
+  it('test-s3 still reaches a host that needs no proxy', async () => {
+    config.updateProxyConfig(BAD, BAD);
+    const response = await app.inject({
+      method: 'POST',
+      url: '/settings/test-s3',
+      payload: s3Settings('minio.ns.svc'),
+    });
+    expect(response.statusCode).toBe(200);
+  });
+
+  it.each([{ httpProxy: BAD }, { httpsProxy: BAD }, { httpProxy: 'proxy:8080' }])(
+    'PUT /proxy and test-proxy refuse %j',
+    async (proxies) => {
+      config.updateProxyConfig(proxyUrl, '');
+
+      const saved = await app.inject({ method: 'PUT', url: '/settings/proxy', payload: proxies });
+      const tested = await app.inject({
+        method: 'POST',
+        url: '/settings/test-proxy',
+        payload: { ...proxies, testUrl: 'http://example.test' },
+      });
+
+      for (const response of [saved, tested]) {
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toEqual({ error: 'InvalidProxy', message: MESSAGE });
+      }
+      expect(config.getProxyConfig().httpProxy).toBe(proxyUrl);
+    },
+  );
 });

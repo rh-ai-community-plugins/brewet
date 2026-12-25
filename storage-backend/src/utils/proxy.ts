@@ -3,6 +3,8 @@
  * cluster always, and the hosts listed in NO_PROXY (or in Settings) and no_proxy.
  * The supported entries are described in docs/user/USER_GUIDE.md.
  */
+import { HttpProxyAgent } from 'http-proxy-agent';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { BlockList, isIP } from 'net';
 
 export interface ProxyConfig {
@@ -88,16 +90,47 @@ export const shouldBypassProxy = (url: string, noProxy = ''): boolean => {
     .some((entry) => entry !== '' && matchesEntry(entry, hostname, port));
 };
 
-/** The proxies to use for a request to `url`: none if it must be sent directly */
-export const proxiesFor = (
+/** Shown to the user, so it never holds the address, which may contain a password */
+export const INVALID_PROXY = 'The proxy address is not valid';
+
+/** Whether an error is INVALID_PROXY, possibly wrapped by the library that sent the request */
+export const isInvalidProxyError = (error: unknown): boolean =>
+  error instanceof Error && error.message.includes(INVALID_PROXY);
+
+/** Whether a proxy address can be used: an http or https URL, or empty for no proxy */
+export const isValidProxy = (address: string): boolean => {
+  if (!address) return true;
+  try {
+    const { protocol, username, password } = new URL(address);
+    // The proxy agents decode these, and fail if they cannot
+    decodeURIComponent(username + password);
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The agent that sends a request to `url` through its proxy
+ *
+ * @returns undefined if the request must be sent directly
+ * @throws INVALID_PROXY if the request needs a proxy whose address cannot be used, as
+ * sending it directly would go against what was configured
+ */
+export const proxyAgentFor = (
   url: string,
   { httpProxy, httpsProxy, noProxy }: ProxyConfig,
-): { httpProxy: string; httpsProxy: string } =>
-  shouldBypassProxy(url, noProxy) ? { httpProxy: '', httpsProxy: '' } : { httpProxy, httpsProxy };
+): HttpProxyAgent<string> | HttpsProxyAgent<string> | undefined => {
+  const isHttps = /^https:/i.test(url);
+  const proxy = isHttps ? httpsProxy : httpProxy;
+  if (!proxy || shouldBypassProxy(url, noProxy)) return undefined;
+  if (!isValidProxy(proxy)) throw new Error(INVALID_PROXY);
+  return isHttps ? new HttpsProxyAgent(proxy) : new HttpProxyAgent(proxy);
+};
 
-/** The URL that S3 requests go to. Without an endpoint, the SDK uses the one of AWS */
+/** The URL that S3 requests go to. Without an endpoint, the SDK uses its variables or AWS */
 export const s3Url = (endpoint: string, region: string): string =>
-  endpoint || `https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;
-
-/** A proxy address for the log, without its user name and password */
-export const withoutCredentials = (proxy: string): string => proxy.slice(proxy.lastIndexOf('@') + 1);
+  endpoint ||
+  process.env.AWS_ENDPOINT_URL_S3 ||
+  process.env.AWS_ENDPOINT_URL ||
+  `https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;

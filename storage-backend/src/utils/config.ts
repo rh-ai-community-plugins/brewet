@@ -4,9 +4,7 @@ import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
 import { getApplyMd5BodyChecksumPlugin } from '@aws-sdk/middleware-apply-body-checksum';
 import http from 'http';
 import https from 'https';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { proxiesFor, ProxyConfig, s3Url } from './proxy';
+import { INVALID_PROXY, ProxyConfig, proxyAgentFor, s3Url } from './proxy';
 
 let accessKeyId = process.env.AWS_ACCESS_KEY_ID || '';
 let secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY || '';
@@ -57,40 +55,18 @@ export const initializeS3Client = (): S3Client => {
     timeout: 30000,
   };
 
-  const agentConfig: {
-    httpAgent?: HttpProxyAgent<string> | http.Agent;
-    httpsAgent?: HttpsProxyAgent<string> | https.Agent;
-  } = {};
-
-  const proxies = proxiesFor(s3Url(endpoint, region), getProxyConfig());
-
-  if (proxies.httpProxy) {
-    try {
-      agentConfig.httpAgent = new HttpProxyAgent<string>(proxies.httpProxy);
-    } catch {
-      // Fall back to standard agent
-      agentConfig.httpAgent = new http.Agent(agentOptions);
-    }
-  } else {
-    agentConfig.httpAgent = new http.Agent(agentOptions);
+  try {
+    const proxyAgent = proxyAgentFor(s3Url(endpoint, region), getProxyConfig());
+    s3ClientOptions.requestHandler = new NodeHttpHandler({
+      connectionTimeout: 5000,
+      requestTimeout: 300000,
+      httpAgent: proxyAgent ?? new http.Agent(agentOptions),
+      httpsAgent: (proxyAgent as https.Agent | undefined) ?? new https.Agent(agentOptions),
+    });
+  } catch {
+    // Fail each request, not the start of the server, so that the address can be corrected
+    s3ClientOptions.requestHandler = { handle: () => Promise.reject(new Error(INVALID_PROXY)) };
   }
-
-  if (proxies.httpsProxy) {
-    try {
-      agentConfig.httpsAgent = new HttpsProxyAgent<string>(proxies.httpsProxy);
-    } catch {
-      agentConfig.httpsAgent = new https.Agent(agentOptions);
-    }
-  } else {
-    agentConfig.httpsAgent = new https.Agent(agentOptions);
-  }
-
-  s3ClientOptions.requestHandler = new NodeHttpHandler({
-    connectionTimeout: 5000,
-    requestTimeout: 300000,
-    httpAgent: agentConfig.httpAgent,
-    httpsAgent: agentConfig.httpsAgent,
-  });
 
   const client = new S3Client(s3ClientOptions) as NodeJsClient<S3Client>;
   // Minio requires Content-MD5 header for DELETE operations

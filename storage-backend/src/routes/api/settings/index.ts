@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ListBucketsCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3';
 import { NodeJsClient } from '@smithy/types';
 import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
+import https from 'https';
 import axios, { AxiosRequestConfig } from 'axios';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -17,7 +18,7 @@ import {
   getProxyConfig,
   updateProxyConfig,
 } from '../../../utils/config';
-import { proxiesFor, s3Url } from '../../../utils/proxy';
+import { INVALID_PROXY, isInvalidProxyError, isValidProxy, proxyAgentFor, s3Url } from '../../../utils/proxy';
 import { updateTransferQueueConcurrency } from '../../../utils/transferQueue';
 import {
   getAllowedExtensions,
@@ -74,7 +75,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     let s3ClientTest: S3Client | undefined;
     try {
-      const { httpProxy, httpsProxy } = proxiesFor(s3Url(endpoint, region), getProxyConfig());
+      const agent = proxyAgentFor(s3Url(endpoint, region), getProxyConfig());
       const s3ClientOptions: any = {
         region,
         endpoint,
@@ -82,17 +83,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         credentials: { accessKeyId, secretAccessKey },
       };
 
-      const agentConfig: any = {};
-      if (httpProxy) {
-        try { agentConfig.httpAgent = new HttpProxyAgent<string>(httpProxy); } catch { /* skip */ }
-      }
-      if (httpsProxy) {
-        try { agentConfig.httpsAgent = new HttpsProxyAgent<string>(httpsProxy); } catch { /* skip */ }
-      }
-      if (agentConfig.httpAgent || agentConfig.httpsAgent) {
+      if (agent) {
         s3ClientOptions.requestHandler = new NodeHttpHandler({
-          ...(agentConfig.httpAgent && { httpAgent: agentConfig.httpAgent }),
-          ...(agentConfig.httpsAgent && { httpsAgent: agentConfig.httpsAgent }),
+          httpAgent: agent,
+          httpsAgent: agent as https.Agent,
         });
       }
 
@@ -106,6 +100,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           error: error.name || 'S3ServiceException',
           message: 'S3 connection test failed',
         });
+      }
+      if (isInvalidProxyError(error)) {
+        return reply.code(500).send({ error: 'InvalidProxy', message: INVALID_PROXY });
       }
       console.error('S3 connection test failed:', error);
       reply.code(500).send({ error: 'InternalError', message: 'S3 connection test failed' });
@@ -142,19 +139,15 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     const hfToken = (body as any).hfToken as string;
     try {
-      const agentsFor = (url: string): { http?: HttpProxyAgent<string>; https?: HttpsProxyAgent<string> } => {
-        const { httpProxy, httpsProxy } = proxiesFor(url, getProxyConfig());
-        if (url.startsWith('https:')) return httpsProxy ? { https: new HttpsProxyAgent(httpsProxy) } : {};
-        return httpProxy ? { http: new HttpProxyAgent(httpProxy) } : {};
-      };
       const whoAmIUrl = 'https://huggingface.co/api/whoami-v2';
       const axiosOptions: AxiosRequestConfig = {
         headers: { Authorization: `Bearer ${hfToken}` },
         proxy: false,
-        httpsAgent: agentsFor(whoAmIUrl).https,
+        httpsAgent: proxyAgentFor(whoAmIUrl, getProxyConfig()),
         // Decided again for each redirect, as the host changes
         beforeRedirect: (options) => {
-          options.agents = agentsFor(options.href);
+          const agent = proxyAgentFor(options.href, getProxyConfig());
+          options.agents = { http: agent, https: agent };
         },
       };
 
@@ -164,6 +157,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         accessTokenDisplayName: response.data.auth?.accessToken?.displayName,
       });
     } catch (error: any) {
+      if (isInvalidProxyError(error)) {
+        return reply.code(500).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+      }
       reply.code(500).send({
         error: error.response?.data?.error || 'Hugging Face API error',
         message: error.response?.data?.error || 'Error testing Hugging Face connection',
@@ -233,6 +229,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     if (noProxy !== undefined && typeof noProxy !== 'string') {
       return reply.code(400).send({ error: 'BadRequest', message: 'noProxy must be a string' });
     }
+    if (!isValidProxy(httpProxy || '') || !isValidProxy(httpsProxy || '')) {
+      return reply.code(400).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+    }
     try {
       if (noProxy === undefined) {
         // Sent by a plugin that does not know this setting: keep the current list
@@ -293,6 +292,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     // Always through the given proxy, even for a host that NO_PROXY exempts
     const { httpProxy, httpsProxy, testUrl } = body as any;
+    if (!isValidProxy(httpProxy || '') || !isValidProxy(httpsProxy || '')) {
+      return reply.code(400).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+    }
 
     try {
       const url = new URL(testUrl);

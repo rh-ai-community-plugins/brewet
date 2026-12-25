@@ -28,8 +28,10 @@ import { InfoIcon } from '@patternfly/react-icons';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerRequired } from '~/app/components/ContainerRequired';
 import { NoProxyHelperText } from '~/app/components/NoProxyHelperText';
+import { ProxyAddressError } from '~/app/components/ProxyAddressError';
 import { storageService } from '~/app/services/storageService';
 import { useSettingsTab } from '~/app/hooks/useSettingsTab';
+import { isValidProxy } from '~/app/utils/proxy';
 import type { S3Settings, HuggingFaceSettings, ProxySettings, FileExtensionSettings } from '~/app/types/storage';
 
 type TabKey = 's3' | 'huggingface' | 'proxy' | 'transfers' | 'pagination' | 'filetypes';
@@ -309,6 +311,8 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
     return <Bullseye><Spinner aria-label="Loading proxy settings" /></Bullseye>;
   }
 
+  const isValid = isValidProxy(settings.httpProxy) && isValidProxy(settings.httpsProxy);
+
   return (
     <Form>
       {alert && (
@@ -322,7 +326,9 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
           value={settings.httpProxy || ''}
           onChange={(_e, v) => setSettings((prev) => ({ ...prev, httpProxy: v }))}
           placeholder="http://proxy:8080"
+          validated={isValidProxy(settings.httpProxy) ? 'default' : 'error'}
         />
+        <ProxyAddressError address={settings.httpProxy} />
       </FormGroup>
       <FormGroup label="HTTPS Proxy" fieldId="proxy-https">
         <TextInput
@@ -330,7 +336,9 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
           value={settings.httpsProxy || ''}
           onChange={(_e, v) => setSettings((prev) => ({ ...prev, httpsProxy: v }))}
           placeholder="https://proxy:8443"
+          validated={isValidProxy(settings.httpsProxy) ? 'default' : 'error'}
         />
+        <ProxyAddressError address={settings.httpsProxy} />
       </FormGroup>
       <FormGroup label="No Proxy" fieldId="proxy-none">
         <TextInput
@@ -350,7 +358,7 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
         />
       </FormGroup>
       <ActionGroup>
-        <Button variant="primary" onClick={handleSave} isLoading={saving} isDisabled={saving || testing}>
+        <Button variant="primary" onClick={handleSave} isLoading={saving} isDisabled={saving || testing || !isValid}>
           Save
         </Button>
         <Button variant="secondary" onClick={handleTest} isLoading={testing} isDisabled={saving || testing}>

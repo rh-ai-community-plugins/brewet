@@ -378,6 +378,24 @@ describe('SettingsPage', () => {
     });
   });
 
+  describe('Proxy address that is not valid', () => {
+    it.each(['HTTP Proxy', 'HTTPS Proxy'])('should not be saved as %s', async (label) => {
+      const user = userEvent.setup();
+      await renderSettingsPage();
+      await user.click(screen.getByRole('tab', { name: /^Proxy/i }));
+      const field = await screen.findByLabelText(label);
+
+      await user.type(field, 'proxy:8080');
+      expect(screen.getByText(/proxy address is not valid/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Save$/i })).toBeDisabled();
+
+      await user.clear(field);
+      await user.type(field, 'http://proxy:8080');
+      expect(screen.queryByText(/proxy address is not valid/i)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Save$/i })).toBeEnabled();
+    });
+  });
+
   describe('Transfer Controls tab', () => {
     it('should load transfer settings from secret', async () => {
       const user = userEvent.setup();

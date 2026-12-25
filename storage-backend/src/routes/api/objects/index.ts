@@ -14,11 +14,9 @@ import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { base64Decode } from '../../../utils/encoding';
 import { getS3Config, getMaxFileSizeBytes, getHFConfig, getProxyConfig } from '../../../utils/config';
-import { proxiesFor, withoutCredentials } from '../../../utils/proxy';
+import { proxyAgentFor } from '../../../utils/proxy';
 import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
@@ -673,16 +671,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         },
       };
       // Decided per request, as redirects change the host
-      const { httpProxy, httpsProxy } = proxiesFor(url, proxies);
-      if (isHttps && httpsProxy) {
-        try { options.agent = new HttpsProxyAgent(httpsProxy); } catch (e) {
-          console.warn('Failed to create HTTPS proxy agent for %s: %s', withoutCredentials(httpsProxy), (e as Error).message);
-        }
-      } else if (!isHttps && httpProxy) {
-        try { options.agent = new HttpProxyAgent(httpProxy); } catch (e) {
-          console.warn('Failed to create HTTP proxy agent for %s: %s', withoutCredentials(httpProxy), (e as Error).message);
-        }
-      }
+      options.agent = proxyAgentFor(url, proxies);
       return isHttps
         ? https.request(options, callback)
         : http.request(options, callback);
