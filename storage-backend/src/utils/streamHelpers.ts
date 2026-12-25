@@ -30,6 +30,14 @@ export function createProgressTransform(
   });
 }
 
+/** The client went away or cancelled the upload before all of the file was read. */
+export class UploadAbortedError extends Error {
+  constructor() {
+    super('The client closed the connection');
+    this.name = 'UploadAbortedError';
+  }
+}
+
 /**
  * Sends a stream as the answer, and closes it when the answer is over: sent, given up by the
  * client (even before this call), or without a body (HEAD). If the stream fails part-way, Fastify
@@ -51,26 +59,32 @@ export function sendStream(reply: FastifyReply, stream: Readable): FastifyReply 
  * listening yet. So the listeners are added as soon as the parser announces the file. When the
  * client goes away it destroys the file without an error, for which `pipeline` can wait for ever
  * if only the end of the closing boundary is missing.
+ *
+ * @param cancelled - Ends the upload in the same way
  */
 export async function receiveFile(
   req: FastifyRequest,
   maxBytes: number,
   tooLarge: () => Error,
+  cancelled?: AbortSignal,
 ): Promise<MultipartFile | undefined> {
   const { raw } = req;
-  const aborted = () => new Error('The client closed the connection');
   // Nothing would ever arrive from it
-  if (raw.aborted) throw aborted();
+  if (raw.aborted || cancelled?.aborted) throw new UploadAbortedError();
   const { pipe } = raw;
   raw.pipe = (parser, options) => {
     raw.pipe = pipe;
     parser.on('file', (_fieldname: string, file: Readable) => {
       file.on('error', (err) => file.destroy(err));
       file.once('limit', () => file.destroy(tooLarge()));
-      const abort = () => file.destroy(aborted());
-      if (raw.aborted) abort();
+      const abort = () => file.destroy(new UploadAbortedError());
+      if (raw.aborted || cancelled?.aborted) abort();
       raw.once('aborted', abort);
-      file.once('close', () => raw.off('aborted', abort));
+      cancelled?.addEventListener('abort', abort);
+      file.once('close', () => {
+        raw.off('aborted', abort);
+        cancelled?.removeEventListener('abort', abort);
+      });
     });
     return pipe.call(raw, parser, options) as typeof parser;
   };

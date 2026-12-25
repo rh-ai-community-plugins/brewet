@@ -233,8 +233,10 @@ class StorageService {
     file: File,
     signal?: AbortSignal,
     onWaiting?: (isWaiting: boolean) => void,
+    uploadId?: string,
   ): Promise<Response> {
-    const encodedPath = base64Encode(path);
+    const query = uploadId ? `?uploadId=${encodeURIComponent(uploadId)}` : '';
+    const encodedPath = `${base64Encode(path)}${query}`;
     if (location.type === 's3') {
       return apiClient.uploadFile(
         namespace,
@@ -251,6 +253,24 @@ class StorageService {
       signal,
       onWaiting,
     );
+  }
+
+  /**
+   * Cancels an upload whose request was aborted.
+   *
+   * @returns whether the file was stored before that, or `null` if the storage does not know
+   */
+  async cancelUpload(
+    namespace: string,
+    uploadId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean | null> {
+    const { stored } = await apiClient.delete<{ stored: boolean | null }>(
+      namespace,
+      `/uploads/${encodeURIComponent(uploadId)}`,
+      signal,
+    );
+    return stored;
   }
 
   async downloadFile(
