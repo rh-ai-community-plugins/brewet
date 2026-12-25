@@ -23,6 +23,7 @@ import { setupSSE, sendSSEEvent, setupKeepAlive } from '../../../utils/sse';
 import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
 import {
   transferQueue,
+  TransferExecutor,
   TransferFileJob,
   TransferJobDestination,
   TransferProgress,
@@ -83,34 +84,68 @@ function parseTransferPath(transferPath: string): [string, string, string] {
   return [type, rest.substring(0, slashIdx), rest.substring(slashIdx + 1)];
 }
 
-type SizeLookup = { size: number } | { error: string };
+type SizeLookup = { size: number; etag?: string } | { error: string; code?: string };
+
+interface StorageFailure {
+  name?: string;
+  message?: string;
+  code?: string;
+  path?: string;
+  syscall?: string;
+  $metadata?: { httpStatusCode?: number };
+}
+
+/** A cause worth naming to the user, or undefined when there is nothing plain to say. */
+function plainReason({ name, code, $metadata }: StorageFailure): string | undefined {
+  const httpStatus = $metadata?.httpStatusCode;
+  if (code === 'ENOENT' || httpStatus === 404) return 'the file was not found';
+  if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
+  return undefined;
+}
 
 /** Turns a failed size lookup into a message that is safe to show; the cause is only logged. */
 function failedLookup(filePath: string, err?: unknown): SizeLookup {
-  const { name, code, $metadata } = (err ?? {}) as {
-    name?: string;
-    code?: string;
-    $metadata?: { httpStatusCode?: number };
-  };
-  const httpStatus = $metadata?.httpStatusCode;
-
-  let reason = 'its size could not be read';
-  if (code === 'ENOENT' || httpStatus === 404) {
-    reason = 'the file was not found';
-  } else if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) {
-    reason = 'access was denied';
-  }
-
-  const cause = err === undefined ? 'no size in the response' : code ?? httpStatus ?? name;
+  const failure = (err ?? {}) as StorageFailure;
+  const { name, code, $metadata } = failure;
+  const cause =
+    err === undefined ? 'no size in the response' : code ?? $metadata?.httpStatusCode ?? name;
   console.warn(`Size lookup failed for ${JSON.stringify(filePath)}: ${cause}`);
-  return { error: `"${filePath}" was not transferred: ${reason}` };
+
+  const reason = plainReason(failure) ?? 'its size could not be read';
+  return { error: `"${filePath}" was not transferred: ${reason}`, code };
+}
+
+const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', 'NotFoundError'];
+
+/** Local storage errors hold absolute paths: log them, and give the user a plain message instead. */
+function withPlainLocalErrors(executor: TransferExecutor): TransferExecutor {
+  return async (file, signal, onProgress) => {
+    try {
+      await executor(file, signal, onProgress);
+    } catch (err: unknown) {
+      const failure = err as StorageFailure;
+      const isLocal = failure.path !== undefined || LOCAL_PATH_ERRORS.includes(failure.name ?? '');
+      if (signal.aborted || !isLocal) throw err;
+
+      console.warn(`Transfer failed for ${JSON.stringify(file.sourcePath)}: ${JSON.stringify(failure.message)}`);
+      const reason = plainReason(failure) ?? `storage error (${failure.code ?? failure.name})`;
+      // The only unlink whose failure gets here is the removal of the source, after the copy
+      const outcome =
+        failure.syscall === 'unlink'
+          ? 'was copied, but its source could not be removed'
+          : 'was not transferred';
+      throw new Error(`"${file.sourcePath}" ${outcome}: ${reason}`);
+    }
+  };
 }
 
 async function lookupS3Size(bucketName: string, key: string): Promise<SizeLookup> {
   try {
     const { s3Client } = getS3Config();
     const head = await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
-    return head.ContentLength === undefined ? failedLookup(key) : { size: head.ContentLength };
+    return head.ContentLength === undefined
+      ? failedLookup(key)
+      : { size: head.ContentLength, etag: head.ETag };
   } catch (err: unknown) {
     return failedLookup(key, err);
   }
@@ -344,10 +379,14 @@ async function transferS3ToS3(
     } else {
       // Multipart copy for objects > 5 GB (AWS single-part copy limit).
       // The byte ranges come from the size lookup, so the source must not change until the last part.
-      const headSource = () =>
-        s3Client.send(new HeadObjectCommand({ Bucket: sourceBucket, Key: file.sourcePath }));
-      const before = await headSource();
-      if (before.ContentLength !== file.size) throw new Error(sourceChangedMessage(file));
+      const lookupSource = async () => {
+        const lookup = await lookupS3Size(sourceBucket, file.sourcePath);
+        // The code lets retryNetworkOperation recognize network errors
+        if ('error' in lookup) throw Object.assign(new Error(lookup.error), { code: lookup.code });
+        return lookup;
+      };
+      const before = await lookupSource();
+      if (before.size !== file.size) throw new Error(sourceChangedMessage(file));
 
       const createResponse = await s3Client.send(
         new CreateMultipartUploadCommand({
@@ -389,8 +428,8 @@ async function transferS3ToS3(
           partNumber++;
         }
 
-        const after = await headSource();
-        if (after.ContentLength !== file.size || after.ETag !== before.ETag) {
+        const after = await lookupSource();
+        if (after.size !== file.size || after.etag !== before.etag) {
           throw new Error(sourceChangedMessage(file));
         }
 
@@ -702,7 +741,12 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       basePath: destPath,
     };
 
-    const jobId = transferQueue.queueJob(transferType, files, executor, destination);
+    const jobId = transferQueue.queueJob(
+      transferType,
+      files,
+      withPlainLocalErrors(executor),
+      destination,
+    );
 
     return reply.send({
       jobId,

@@ -1,5 +1,5 @@
 import Fastify, { FastifyInstance } from 'fastify';
-import { promises as fs } from 'fs';
+import nodeFs, { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -144,17 +144,23 @@ interface TransferOptions {
   source?: string;
   destination?: string;
   type?: 'file' | 'directory';
+  deleteSource?: boolean;
 }
 
-/** Moves (copies then deletes) the items and waits for the end of the job. */
+/** Moves (copies then deletes, unless told otherwise) the items and waits for the end of the job. */
 async function move(
   paths: string[],
-  { source = 's3:source-bucket', destination = 's3:dest-bucket/out', type = 'file' }: TransferOptions = {},
+  {
+    source = 's3:source-bucket',
+    destination = 's3:dest-bucket/out',
+    type = 'file',
+    deleteSource = true,
+  }: TransferOptions = {},
 ): Promise<TransferProgress> {
   const response = await app.inject({
     method: 'POST',
     url: '/api/transfer',
-    payload: { source, destination, items: paths.map((p) => ({ path: p, type })), deleteSource: true },
+    payload: { source, destination, items: paths.map((p) => ({ path: p, type })), deleteSource },
   });
   expect(response.statusCode).toBe(200);
   const { jobId } = response.json();
@@ -256,7 +262,111 @@ describe('move of a file whose size cannot be read', () => {
   });
 });
 
+/** Makes one fs call fail for one file, as the tests may run as root. The message is the real one. */
+function failFs(call: 'stat' | 'open' | 'unlink' | 'realpath', fileName: string, code: string): void {
+  const absolute = path.join(mockStorageRoot, fileName);
+  const error = Object.assign(new Error(`${code}: some error, ${call} '${absolute}'`), {
+    code,
+    syscall: call,
+    path: absolute,
+  });
+  if (call === 'open') {
+    // A read stream reports a failed open through its "error" event
+    const original = nodeFs.createReadStream;
+    jest.spyOn(nodeFs, 'createReadStream').mockImplementation(((file: string) =>
+      file === absolute
+        ? new Readable({ read() { this.destroy(error); } })
+        : original(file)) as typeof nodeFs.createReadStream);
+    return;
+  }
+  const original = fs[call] as (...args: unknown[]) => Promise<unknown>;
+  jest.spyOn(fs, call).mockImplementation((async (file: string, ...rest: unknown[]) => {
+    if (file === absolute) throw error;
+    return original.call(fs, file, ...rest);
+  }) as never);
+}
+
+describe('local source file that cannot be read', () => {
+  const local = { source: 'local:local-0' };
+
+  beforeEach(async () => {
+    await fs.writeFile(path.join(mockStorageRoot, 'bad.txt'), 'precious');
+    await fs.writeFile(path.join(mockStorageRoot, 'good.txt'), 'good');
+  });
+
+  const checkConflicts = async (item: string) =>
+    (
+      await app.inject({
+        method: 'POST',
+        url: '/api/transfer/check-conflicts',
+        payload: { ...local, destination: 's3:dest-bucket/out', items: [{ path: item, type: 'file' }] },
+      })
+    ).json();
+
+  it.each([
+    ['stat', 'EACCES', 'access was denied'],
+    ['realpath', 'EACCES', 'access was denied'],
+    ['stat', 'ENOENT', 'the file was not found'],
+    ['stat', 'EIO', 'its size could not be read'],
+  ] as const)('size lookup, %s fails with %s: %s', async (call, code, reason) => {
+    failFs(call, 'bad.txt', code);
+    put('dest-bucket/out/bad.txt', 'previous');
+
+    expect((await checkConflicts('bad.txt')).conflicts).toEqual([
+      { path: 'bad.txt', sourceSize: null, destinationSize: 8 },
+    ]);
+    const progress = await move(['bad.txt', 'good.txt'], local);
+
+    expect(progress).toMatchObject({ status: 'failed', completedFiles: 1, failedFiles: 1 });
+    expect(progress.error).toBe(`"bad.txt" was not transferred: ${reason}`);
+    expect(content('dest-bucket/out/bad.txt')).toBe('previous');
+    expect(await fs.readdir(mockStorageRoot)).toEqual(['bad.txt']);
+  });
+
+  it.each([
+    ['s3:dest-bucket/out', 'EACCES', 'access was denied'],
+    ['s3:dest-bucket/out', 'ENOENT', 'the file was not found'],
+    ['s3:dest-bucket/out', 'EIO', 'storage error (EIO)'],
+    ['local:local-0/out', 'EACCES', 'access was denied'],
+  ])('read to %s fails with %s: %s', async (destination, code, reason) => {
+    failFs('open', 'bad.txt', code);
+
+    const progress = await move(['bad.txt', 'good.txt'], { ...local, destination });
+
+    expect(progress).toMatchObject({ status: 'failed', completedFiles: 1, failedFiles: 1 });
+    expect(progress.error).toBe(`"bad.txt" was not transferred: ${reason}`);
+    expect(JSON.stringify(progress)).not.toContain(mockStorageRoot);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining(mockStorageRoot));
+    expect(await fs.readFile(path.join(mockStorageRoot, 'bad.txt'), 'utf8')).toBe('precious');
+    expect(content('dest-bucket/out/bad.txt')).toBeUndefined();
+  });
+
+  it('says that the file was copied when only the removal of the source fails', async () => {
+    failFs('unlink', 'bad.txt', 'EACCES');
+
+    const progress = await move(['bad.txt'], local);
+
+    expect(content('dest-bucket/out/bad.txt')).toBe('precious');
+    expect(progress.error).toBe(
+      '"bad.txt" was copied, but its source could not be removed: access was denied',
+    );
+  });
+});
+
 describe('move of empty files and folders', () => {
+  it('copies an empty local folder as exactly one empty marker', async () => {
+    await fs.mkdir(path.join(mockStorageRoot, 'empty-dir'));
+
+    const progress = await move(['empty-dir'], {
+      source: 'local:local-0',
+      type: 'directory',
+      deleteSource: false,
+    });
+
+    expect(progress.status).toBe('completed');
+    expect([...objects]).toEqual([['dest-bucket/out/empty-dir/.s3keep', { content: '' }]]);
+  });
+
   it('moves a real zero-byte object', async () => {
     put('source-bucket/empty.txt', '');
 
@@ -304,6 +414,48 @@ describe('move of an object that changes after its size was read', () => {
     expect(s3Mock.commandCalls(AbortMultipartUploadCommand)).toHaveLength(
       s3Mock.commandCalls(CreateMultipartUploadCommand).length,
     );
+  });
+
+  describe.each(['before', 'after'])('size check %s a copy above 5 GB', (when) => {
+    const breakHead = (change: () => void) => {
+      put('source-bucket/huge.bin', 'old', { size: SIX_GB, etag: '"1"' });
+      if (when === 'before') afterHead = change;
+      else afterPart = change;
+    };
+
+    it.each([
+      [403, 'access was denied'],
+      [404, 'the file was not found'],
+      [503, 'its size could not be read'],
+    ])('refused with %i: %s', async (status, reason) => {
+      breakHead(() => headErrors.set('source-bucket/huge.bin', httpError(status, 'x', 'UnknownError')));
+
+      const progress = await move(['huge.bin']);
+
+      expect(progress.error).toBe(`"huge.bin" was not transferred: ${reason}`);
+      expect([...objects.keys()]).toEqual(['source-bucket/huge.bin']);
+    });
+
+    it('does not claim that the file changed when the size is missing', async () => {
+      breakHead(() => sizeless.add('source-bucket/huge.bin'));
+
+      const progress = await move(['huge.bin']);
+
+      expect(progress.error).toBe('"huge.bin" was not transferred: its size could not be read');
+      expect([...objects.keys()]).toEqual(['source-bucket/huge.bin']);
+    });
+  });
+
+  it('retries after a network error in the size check', async () => {
+    put('source-bucket/huge.bin', 'old', { size: SIX_GB, etag: '"1"' });
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    afterHead = () => {
+      afterHead = () => undefined;
+      headErrors.set('source-bucket/huge.bin', reset);
+      setTimeout(() => headErrors.clear(), 300);
+    };
+
+    expect((await move(['huge.bin'])).status).toBe('completed');
   });
 
   it('still moves an unchanged object above 5 GB', async () => {
