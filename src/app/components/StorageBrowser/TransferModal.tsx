@@ -340,7 +340,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const result = await storageService.checkConflicts(namespace, request, controller.signal);
       if (!mountedRef.current) return;
       setConflictResult(result);
-      if (result.conflicts.length > 0) {
+      if (result.conflicts.length > 0 || result.unchecked?.length) {
         setStep('conflicts');
       } else {
         setStep('progress');
@@ -544,25 +544,51 @@ const TransferModal: React.FC<TransferModalProps> = ({
   const renderConflictsStep = () => (
     <>
       <ModalBody>
-        {conflictResult && conflictResult.conflicts.length > 0 && (
+        {conflictResult && (
           <>
-            <Alert
-              variant="warning"
-              title={`${conflictResult.conflicts.length} file${conflictResult.conflicts.length !== 1 ? 's' : ''} already exist at the destination`}
-              isInline
-              className="pf-v6-u-mb-md"
-            />
+            {conflictResult.conflicts.length > 0 && (
+              <>
+                <Alert
+                  variant="warning"
+                  title={`${conflictResult.conflicts.length} file${conflictResult.conflicts.length !== 1 ? 's' : ''} already exist at the destination`}
+                  isInline
+                  className="pf-v6-u-mb-md"
+                />
 
-            <List isPlain className="pf-v6-u-mb-md transfer-modal__conflict-list">
-              {conflictResult.conflicts.map((c) => (
-                <ListItem key={c.path}>
-                  {c.path}{' '}
-                  <Content component="small">
-                    (source: {c.sourceSize === null ? 'unknown size' : formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
-                  </Content>
-                </ListItem>
-              ))}
-            </List>
+                <List isPlain className="pf-v6-u-mb-md transfer-modal__conflict-list">
+                  {conflictResult.conflicts.map((c) => (
+                    <ListItem key={c.path}>
+                      {c.path}{' '}
+                      <Content component="small">
+                        (source: {c.sourceSize === null ? 'unknown size' : formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
+                      </Content>
+                    </ListItem>
+                  ))}
+                </List>
+              </>
+            )}
+
+            {!!conflictResult.unchecked?.length && (
+              <Alert
+                variant="warning"
+                title={`Brewet could not check whether ${fileCount(conflictResult.unchecked.length)} already exist${conflictResult.unchecked.length === 1 ? 's' : ''} at the destination`}
+                isInline
+                className="pf-v6-u-mb-md"
+              >
+                <p>
+                  With &quot;Skip&quot; or &quot;Rename&quot;, such a file is not transferred if it still cannot be
+                  checked then. With &quot;Overwrite&quot;, an existing file may be replaced.
+                </p>
+                <List className="transfer-modal__conflict-list">
+                  {conflictResult.unchecked.slice(0, MAX_LISTED_FILES).map((name) => (
+                    <ListItem key={name}>{name}</ListItem>
+                  ))}
+                  {conflictResult.unchecked.length > MAX_LISTED_FILES && (
+                    <ListItem>and {conflictResult.unchecked.length - MAX_LISTED_FILES} more</ListItem>
+                  )}
+                </List>
+              </Alert>
+            )}
 
             {conflictResult.warning && (
               <Alert variant="info" title={conflictResult.warning} isInline className="pf-v6-u-mb-md" />

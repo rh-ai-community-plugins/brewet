@@ -177,6 +177,24 @@ describe('TransferModal', () => {
       expect(await screen.findByText(/source: unknown size, dest: 512/)).toBeInTheDocument();
     });
 
+    it('should say that the check failed for some files, instead of starting the transfer', async () => {
+      mockService.initiateTransfer.mockClear();
+      mockService.checkConflicts.mockResolvedValue({ conflicts: [], nonConflicting: [], unchecked: ['file1.txt'] });
+
+      render(<TransferModal {...defaultProps} />);
+      await userEvent.click(screen.getByText('Select destination...'));
+      await userEvent.click(screen.getByText('dest-bucket'));
+      await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+      expect(
+        await screen.findByText(/could not check whether 1 file already exists at the destination/),
+      ).toBeInTheDocument();
+      expect(screen.getByText('file1.txt')).toBeInTheDocument();
+      expect(screen.queryByText(/already exist at/)).not.toBeInTheDocument();
+      expect(screen.getByText(/replaced file cannot be restored/)).toBeInTheDocument();
+      expect(mockService.initiateTransfer).not.toHaveBeenCalled();
+    });
+
     it('should show warning from conflict check', async () => {
       mockService.checkConflicts.mockResolvedValue({
         conflicts: [{ path: 'big.bin', sourceSize: 999, destinationSize: 111 }],

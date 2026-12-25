@@ -186,12 +186,12 @@ describe('POST /api/transfer', () => {
     }
   });
 
-  it('does not create .s3keep marker for empty local directory when destination is local', async () => {
+  it('creates an empty local directory without .s3keep marker in local→local transfer', async () => {
     const testDir = '/tmp/test-storage';
     const emptyDirName = `empty-dir-local-${Date.now()}`;
-    const emptyDirPath = `${testDir}/${emptyDirName}`;
+    const destName = `dest-${Date.now()}`;
 
-    await fsPromises.mkdir(emptyDirPath, { recursive: true });
+    await fsPromises.mkdir(`${testDir}/${emptyDirName}`, { recursive: true });
 
     try {
       const response = await app.inject({
@@ -199,17 +199,17 @@ describe('POST /api/transfer', () => {
         url: '/api/transfer',
         payload: {
           source: 'local:local-0',
-          destination: 'local:local-0/dest',
+          destination: `local:local-0/${destName}`,
           items: [{ path: emptyDirName, type: 'directory' }],
         },
       });
 
-      // No files means 400 Empty Transfer — .s3keep is not created for local→local
-      expect(response.statusCode).toBe(400);
-      const body = JSON.parse(response.body);
-      expect(body.error).toBe('Empty Transfer');
+      expect(response.statusCode).toBe(200);
+      expect(await finished(response.json().jobId)).toMatchObject({ status: 'completed' });
+      expect(await fsPromises.readdir(`${testDir}/${destName}/${emptyDirName}`)).toEqual([]);
     } finally {
-      await fsPromises.rm(emptyDirPath, { recursive: true, force: true });
+      await fsPromises.rm(`${testDir}/${emptyDirName}`, { recursive: true, force: true });
+      await fsPromises.rm(`${testDir}/${destName}`, { recursive: true, force: true });
     }
   });
 
@@ -476,7 +476,9 @@ describe('POST /api/transfer/check-conflicts', () => {
 
   it('reports no conflicts when destination is clear', async () => {
     s3Mock.on(HeadObjectCommand, { Bucket: 'source-bucket' }).resolves({ ContentLength: 500 });
-    s3Mock.on(HeadObjectCommand, { Bucket: 'dest-bucket' }).rejects(new Error('NotFound'));
+    s3Mock.on(HeadObjectCommand, { Bucket: 'dest-bucket' }).rejects(
+      Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }),
+    );
 
     const response = await app.inject({
       method: 'POST',

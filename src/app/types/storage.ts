@@ -104,6 +104,8 @@ export interface ConflictCheckResult {
     destinationSize: number;
   }>;
   nonConflicting: string[];
+  /** Files for which it could not be found out whether they exist at the destination */
+  unchecked?: string[];
   warning?: string;
 }
 

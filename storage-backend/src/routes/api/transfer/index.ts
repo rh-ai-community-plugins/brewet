@@ -191,12 +191,15 @@ function createFileJob(
     : { ...job, size: lookup.size };
 }
 
-async function listS3DirectoryRecursive(
+/** A transfer that is refused as a whole, with a message for the user */
+class RefusedTransfer extends Error {}
+
+/** Lists what is under a prefix in pages, so that what was listed before a failure is not lost. */
+async function* listS3DirectoryRecursive(
   bucketName: string,
   prefix: string,
-): Promise<{ key: string; lookup: SizeLookup }[]> {
+): AsyncGenerator<{ key: string; lookup: SizeLookup }> {
   const { s3Client } = getS3Config();
-  const results: { key: string; lookup: SizeLookup }[] = [];
   let token: string | undefined;
 
   do {
@@ -208,65 +211,133 @@ async function listS3DirectoryRecursive(
         MaxKeys: 1000,
       }),
     );
-
-    if (response.Contents) {
-      for (const obj of response.Contents) {
-        if (obj.Key && !obj.Key.endsWith('.s3keep')) {
-          results.push({
-            key: obj.Key,
-            lookup: obj.Size === undefined ? failedLookup(obj.Key) : { size: obj.Size },
-          });
-        }
-      }
+    for (const obj of response.Contents ?? []) {
+      if (!obj.Key) continue;
+      yield {
+        key: obj.Key,
+        lookup: obj.Size === undefined ? failedLookup(obj.Key) : { size: obj.Size },
+      };
     }
-
-    if (results.length > MAX_EXPANDED_FILES) {
-      throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
-    }
-
     token = response.NextContinuationToken;
   } while (token);
-
-  return results;
 }
 
-async function listLocalDirectoryRecursive(
-  locationId: string,
-  basePath: string,
-): Promise<{ relativePath: string; lookup: SizeLookup }[]> {
-  const results: { relativePath: string; lookup: SizeLookup }[] = [];
+/** Stands for an empty folder. The marker of an S3 folder is an empty object, that of a local one is the folder. */
+function folderMarker(sourcePath: string, folder: string, destType: string): TransferFileJob {
+  return {
+    sourcePath,
+    destinationPath: destType === 's3' ? path.posix.join(folder, '.s3keep') : folder,
+    size: 0,
+    status: 'pending',
+    loaded: 0,
+    isFolderMarker: true,
+  };
+}
 
-  async function recurse(currentRelative: string): Promise<void> {
-    const absolutePath = await resolveLocalPath(locationId, currentRelative || '.');
-    const entries = await fs.readdir(absolutePath, { withFileTypes: true });
+async function expandS3Folder(
+  bucketName: string,
+  prefix: string,
+  destination: string,
+  destType: string,
+): Promise<TransferFileJob[]> {
+  const files: TransferFileJob[] = [];
+  /** Only needed when there is nothing else in the folder */
+  const markers: TransferFileJob[] = [];
+
+  for await (const { key, lookup } of listS3DirectoryRecursive(bucketName, prefix)) {
+    const relPath = key.substring(prefix.length);
+    const target = path.posix.join(destination, relPath);
+    const isEmpty = 'size' in lookup && lookup.size === 0;
+
+    if (isEmpty && path.posix.basename(key) === '.s3keep' && !key.endsWith('/')) {
+      markers.push(folderMarker(key, path.posix.dirname(target), destType));
+    } else if (isEmpty && !relPath) {
+      markers.push(folderMarker(key, destination, destType));
+    } else if (destType === 'local' && key.endsWith('/')) {
+      files.push(
+        isEmpty
+          ? folderMarker(key, target.replace(/\/$/, ''), destType)
+          : createFileJob(key, target, { error: `"${key}" was not transferred: a PVC cannot hold a file with this name` }),
+      );
+    } else if (relPath) {
+      files.push(createFileJob(key, target, lookup));
+    }
+    if (files.length + markers.length > MAX_EXPANDED_FILES) {
+      throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
+    }
+  }
+
+  if (files.length > 0) return files;
+  return markers.length > 0 ? markers : [folderMarker(prefix, destination, destType)];
+}
+
+async function expandLocalFolder(
+  locationId: string,
+  folder: string,
+  destination: string,
+  destType: string,
+): Promise<TransferFileJob[]> {
+  const files: TransferFileJob[] = [];
+  const emptyFolders: TransferFileJob[] = [];
+
+  async function recurse(current: string, currentDestination: string): Promise<void> {
+    const entries = await fs.readdir(await resolveLocalPath(locationId, current || '.'), { withFileTypes: true });
+    if (entries.length === 0) emptyFolders.push(folderMarker(`${current}/`, currentDestination, destType));
 
     for (const entry of entries) {
-      const childRelative = currentRelative ? path.join(currentRelative, entry.name) : entry.name;
+      const child = path.join(current, entry.name);
+      const childDestination = path.posix.join(currentDestination, entry.name);
 
       if (entry.isDirectory()) {
-        await recurse(childRelative);
+        await recurse(child, childDestination);
       } else if (entry.isFile() && !isUploadTempFile(entry.name)) {
-        if (results.length >= MAX_EXPANDED_FILES) {
+        if (files.length >= MAX_EXPANDED_FILES) {
           throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }
-        results.push({
-          relativePath: childRelative,
-          lookup: await lookupLocalSize(locationId, childRelative),
-        });
+        files.push(createFileJob(child, childDestination, await lookupLocalSize(locationId, child)));
       }
     }
   }
 
-  await recurse(basePath);
-  return results;
+  await recurse(folder, destination);
+  if (files.length > 0) return files;
+  return emptyFolders.length > 0 ? emptyFolders : [folderMarker(`${folder}/`, destination, destType)];
+}
+
+/** A folder without `//`, `.` or a slash at the end; empty for the root */
+const folderPath = (p: string) => path.posix.normalize(p).replace(/^\.?\/?$|\/$/, '');
+
+/** Whether a folder would end up below itself, also through a link or another storage location. */
+async function isInsideItself(folder: StoragePath, result: StoragePath): Promise<boolean> {
+  if (folder.type !== result.type) return false;
+  if (folder.type === 's3') {
+    const prefix = folder.path && `${folder.path}/`;
+    return (
+      folder.locationId === result.locationId &&
+      result.path !== folder.path &&
+      result.path.startsWith(prefix)
+    );
+  }
+
+  const stat = (p: string) =>
+    fs.stat(p, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return undefined;
+      throw err;
+    });
+  const source = await stat(await resolveLocalPath(folder.locationId, folder.path));
+  let current = await resolveLocalPath(result.locationId, result.path);
+  while (source && current !== path.dirname(current)) {
+    current = path.dirname(current);
+    const parent = await stat(current);
+    if (parent?.dev === source.dev && parent.ino === source.ino) return true;
+  }
+  return false;
 }
 
 async function expandItemsToFiles(
-  sourceType: string,
-  sourceLocationId: string,
-  sourcePath: string,
+  source: StoragePath,
+  destination: StoragePath,
   items: TransferItem[],
-  destType: string,
 ): Promise<TransferFileJob[]> {
   if (items.length > MAX_ITEMS_PER_REQUEST) {
     throw new Error(`Too many items: ${items.length} exceeds limit of ${MAX_ITEMS_PER_REQUEST}`);
@@ -275,53 +346,30 @@ async function expandItemsToFiles(
   const files: TransferFileJob[] = [];
 
   for (const item of items) {
-    const itemPath = sourcePath ? path.posix.join(sourcePath, item.path) : item.path;
+    const itemPath = source.path ? path.posix.join(source.path, item.path) : item.path;
 
     if (item.type === 'directory') {
-      if (sourceType === 's3') {
-        const prefix = itemPath.endsWith('/') ? itemPath : itemPath + '/';
-        const s3Files = await listS3DirectoryRecursive(sourceLocationId, prefix);
-        for (const f of s3Files) {
-          const relPath = f.key.substring(prefix.length);
-          if (!relPath) continue;
-          files.push(createFileJob(f.key, path.posix.join(item.path, relPath), f.lookup));
-        }
-        // For S3-source transfers, create .s3keep markers for empty S3 source prefixes
-        if (destType === 's3' && s3Files.length === 0) {
-          files.push({
-            sourcePath: prefix,
-            destinationPath: path.posix.join(item.path, '.s3keep'),
-            size: 0,
-            status: 'pending',
-            loaded: 0,
-            isFolderMarker: true,
-          });
-        }
-      } else {
-        const localFiles = await listLocalDirectoryRecursive(sourceLocationId, itemPath);
-        for (const f of localFiles) {
-          const relPath = itemPath ? f.relativePath.substring(itemPath.length + 1) : f.relativePath;
-          files.push(
-            createFileJob(f.relativePath, path.posix.join(item.path, relPath || f.relativePath), f.lookup),
-          );
-        }
-        // For local→S3 transfers, create .s3keep markers for empty local directories
-        if (destType === 's3' && localFiles.length === 0) {
-          files.push({
-            sourcePath: itemPath + '/',
-            destinationPath: path.posix.join(item.path, '.s3keep'),
-            size: 0,
-            status: 'pending',
-            loaded: 0,
-            isFolderMarker: true,
-          });
-        }
+      const folder = folderPath(itemPath);
+      const result = folderPath(path.posix.join(destination.path, item.path));
+      if (await isInsideItself({ ...source, path: folder }, { ...destination, path: result })) {
+        throw new RefusedTransfer(`"${item.path}" cannot be moved or copied into itself or one of its subfolders`);
       }
+
+      const expanded =
+        source.type === 's3'
+          ? await expandS3Folder(
+              source.locationId,
+              itemPath.endsWith('/') ? itemPath : `${itemPath}/`,
+              item.path,
+              destination.type,
+            )
+          : await expandLocalFolder(source.locationId, folder, item.path, destination.type);
+      for (const file of expanded) files.push(file);
     } else {
       const lookup =
-        sourceType === 's3'
-          ? await lookupS3Size(sourceLocationId, itemPath)
-          : await lookupLocalSize(sourceLocationId, itemPath);
+        source.type === 's3'
+          ? await lookupS3Size(source.locationId, itemPath)
+          : await lookupLocalSize(source.locationId, itemPath);
       files.push(createFileJob(itemPath, item.path, lookup));
     }
   }
@@ -603,8 +651,15 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     let files: TransferFileJob[];
     try {
-      files = await expandItemsToFiles(sourceType, sourceLocationId, sourcePath, body.items, destType);
+      files = await expandItemsToFiles(
+        { type: sourceType as 's3' | 'local', locationId: sourceLocationId, path: sourcePath },
+        { type: destType as 's3' | 'local', locationId: destLocationId, path: destPath },
+        body.items,
+      );
     } catch (err: unknown) {
+      if (err instanceof RefusedTransfer) {
+        return reply.code(400).send({ error: 'Bad Request', message: err.message });
+      }
       return reply.code(500).send({
         error: 'Expansion Error',
         message: err instanceof Error ? err.message : 'Failed to expand transfer items',
@@ -979,8 +1034,15 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     let files: TransferFileJob[];
     try {
-      files = await expandItemsToFiles(sourceType, sourceLocationId, sourcePath, body.items, destType);
+      files = await expandItemsToFiles(
+        { type: sourceType as 's3' | 'local', locationId: sourceLocationId, path: sourcePath },
+        { type: destType as 's3' | 'local', locationId: destLocationId, path: destPath },
+        body.items,
+      );
     } catch (err: unknown) {
+      if (err instanceof RefusedTransfer) {
+        return reply.code(400).send({ error: 'Bad Request', message: err.message });
+      }
       return reply.code(500).send({
         error: 'Expansion Error',
         message: err instanceof Error ? err.message : 'Failed to expand items',
@@ -989,6 +1051,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     const conflicts: ConflictEntry[] = [];
     const nonConflicting: string[] = [];
+    /** Files for which the destination did not say whether they exist */
+    const unchecked: string[] = [];
     let warning: string | undefined;
 
     const totalSize = files.reduce((sum, f) => sum + f.size, 0);
@@ -1009,7 +1073,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       if (file.isFolderMarker) continue;
 
       const existing = await findExisting(destinationOf(destination, file));
-      if (existing && existing !== 'unknown') {
+      if (existing === 'unknown') {
+        unchecked.push(file.destinationPath);
+      } else if (existing) {
         conflicts.push({
           path: file.destinationPath,
           sourceSize: file.status === 'failed' ? null : file.size,
@@ -1020,6 +1086,6 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
     }
 
-    return { conflicts, nonConflicting, warning };
+    return { conflicts, nonConflicting, unchecked: unchecked.length > 0 ? unchecked : undefined, warning };
   });
 };
