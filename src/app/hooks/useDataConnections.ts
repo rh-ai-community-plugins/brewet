@@ -3,7 +3,7 @@ import { DataConnection } from '~/app/types/k8s';
 
 export function useDataConnections(namespace: string | null) {
   const [dataConnections, setDataConnections] = useState<DataConnection[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(namespace !== null);
   const [error, setError] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
 

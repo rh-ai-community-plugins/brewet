@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Bullseye,
   EmptyState,
   EmptyStateBody,
   EmptyStateFooter,
@@ -30,6 +31,12 @@ export const ContainerRequired: React.FC<ContainerRequiredProps> = ({ children }
           Select a project from the toolbar to get started with storage management.
         </EmptyStateBody>
       </EmptyState>
+    );
+  } else if (containerStatus === 'loading') {
+    content = (
+      <Bullseye>
+        <Spinner aria-label="Loading Brewet status" />
+      </Bullseye>
     );
   } else if (containerStatus === 'none') {
     content = (

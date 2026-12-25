@@ -19,8 +19,15 @@ interface ReviewStepProps {
   dataConnection: DataConnection | null;
   pvcMounts: PvcMount[];
   settings?: ContainerSettings;
+  isEditMode?: boolean;
   isCreating: boolean;
   createError: string | null;
+  /** Why it cannot be saved */
+  problems: string[];
+  /** Saving ends the running pod */
+  willRestart?: boolean;
+  /** The new pod may wait for a PVC that the old one holds */
+  mayWait?: boolean;
 }
 
 function maskToken(value: string): string {
@@ -33,8 +40,12 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   dataConnection,
   pvcMounts,
   settings,
+  isEditMode = false,
   isCreating,
   createError,
+  problems,
+  willRestart = false,
+  mayWait = false,
 }) => {
   const hasSettings = settings && (
     settings.hfToken || settings.httpProxy || settings.httpsProxy || settings.noProxy ||
@@ -45,9 +56,24 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   <Stack hasGutter>
     <StackItem>
       <Content component="p">
-        Review the configuration before creating.
+        Review the configuration before {isEditMode ? 'saving' : 'creating'}.
       </Content>
     </StackItem>
+    {problems.length > 0 && (
+      <StackItem>
+        <Alert variant="warning" isInline title={`Cannot be ${isEditMode ? 'saved' : 'created'} yet`}>
+          {problems.map((problem) => <div key={problem}>{problem}</div>)}
+        </Alert>
+      </StackItem>
+    )}
+    {willRestart && (
+      <StackItem>
+        <Alert variant="warning" isInline title="Saving restarts the storage backend">
+          It is not available for a moment, and running transfers stop. Wait for them to end before you save.
+          {mayWait && ' The Deployment has an update strategy of its own, which is kept: if the storage backend does not start again because the old pod still uses a PVC, stop and start Brewet.'}
+        </Alert>
+      </StackItem>
+    )}
     <StackItem>
       <DescriptionList isHorizontal>
         <DescriptionListGroup>
@@ -68,7 +94,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
             ) : (
               <LabelGroup>
                 {pvcMounts.map((m) => (
-                  <Label key={m.pvc.metadata.name}>
+                  <Label key={`${m.pvc.metadata.name}:${m.mountPath}`}>
                     {m.pvc.metadata.name} → {m.mountPath}
                   </Label>
                 ))}
@@ -120,13 +146,13 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
     </StackItem>
     {isCreating && (
       <StackItem>
-        <Spinner aria-label="Creating Brewet resources" size="lg" />
-        <Content component="p">Creating Brewet resources...</Content>
+        <Spinner aria-label={isEditMode ? 'Saving the configuration' : 'Creating Brewet resources'} size="lg" />
+        <Content component="p">{isEditMode ? 'Saving the configuration...' : 'Creating Brewet resources...'}</Content>
       </StackItem>
     )}
     {createError && (
       <StackItem>
-        <Alert variant="danger" isInline title="Creation failed">
+        <Alert variant="danger" isInline title={isEditMode ? 'Saving failed' : 'Creation failed'}>
           {createError}
         </Alert>
       </StackItem>
