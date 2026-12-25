@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
 import { ContainerWizard } from '../ContainerWizard/ContainerWizard';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { useDataConnections } from '~/app/hooks/useDataConnections';
@@ -290,6 +290,84 @@ describe('ContainerWizard', () => {
       await waitFor(() => {
         expect(screen.getByRole('radio', { name: 'my-dc-secret' })).toBeChecked();
       });
+    });
+  });
+
+  describe('Proxy address that is not valid', () => {
+    it.each(['HTTP Proxy', 'HTTPS Proxy'])('should stop the wizard for %s', async (label) => {
+      setupMocks({ containerStatus: 'none' });
+      render(<ContainerWizard onClose={jest.fn()} />);
+      const nextButton = () => screen.getAllByRole('button', { name: /Next/i })[0];
+      for (let i = 0; i < 2; i++) await act(async () => { nextButton().click(); });
+
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'http://u:p@host:99999' } });
+      expect(screen.getByText(/proxy address is not valid/i)).toBeInTheDocument();
+      expect(nextButton()).toBeDisabled();
+
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'http://host:8080' } });
+      expect(nextButton()).toBeEnabled();
+    });
+
+    it('should not be saved again when a container is edited', async () => {
+      setupMocks({
+        containerInfo: { name: 'b', namespace: 'test-ns', replicas: 1, readyReplicas: 1, envFrom: [], volumes: [], volumeMounts: [] },
+      });
+      let restore!: (settings: object) => void;
+      mockStorageService.readSettingsSecret.mockReturnValue(new Promise((resolve) => { restore = resolve; }));
+      await act(async () => { render(<ContainerWizard isEditMode onClose={jest.fn()} />); });
+      for (let i = 0; i < 3; i++) {
+        await act(async () => { screen.getAllByRole('button', { name: /Next/i })[0].click(); });
+      }
+
+      // The saved settings arrive when the last step is already open
+      await act(async () => { restore({ httpProxy: 'http://u:p@host:99999' }); });
+
+      expect(screen.getByRole('button', { name: /^Save$/i })).toBeDisabled();
+    });
+  });
+
+  describe('No Proxy setting', () => {
+    const next = async () => {
+      await act(async () => { screen.getAllByRole('button', { name: /Next/i })[0].click(); });
+    };
+
+    it('should pass the entered list to the new container, and show it for review', async () => {
+      setupMocks({ containerStatus: 'none' });
+      const { createContainer } = mockUseBrewetContainer();
+      render(<ContainerWizard onClose={jest.fn()} />);
+
+      await next();
+      await next();
+      fireEvent.change(screen.getByLabelText('No Proxy'), { target: { value: '.example.com' } });
+      await next();
+      expect(screen.getByText('.example.com')).toBeInTheDocument();
+      await act(async () => { screen.getByRole('button', { name: /Create/i }).click(); });
+
+      expect(createContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ settings: { noProxy: '.example.com' } }),
+      );
+    });
+
+    it('should keep the saved list when a container is edited', async () => {
+      setupMocks({
+        containerInfo: { name: 'b', namespace: 'test-ns', replicas: 1, readyReplicas: 1, envFrom: [], volumes: [], volumeMounts: [] },
+      });
+      mockStorageService.readSettingsSecret.mockResolvedValue({ noProxy: '.example.com' });
+      const onClose = jest.fn();
+      const { updateContainer } = mockUseBrewetContainer();
+      await act(async () => { render(<ContainerWizard isEditMode onClose={onClose} />); });
+
+      for (let i = 0; i < 3; i++) await next();
+      await act(async () => { screen.getByRole('button', { name: /^(Save|Update|Create)/i }).click(); });
+      await waitFor(() => expect(onClose).toHaveBeenCalled());
+
+      expect(updateContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ settings: { noProxy: '.example.com' } }),
+      );
+      expect(mockStorageService.updateProxySettings).toHaveBeenCalledWith(
+        'test-ns',
+        expect.objectContaining({ noProxy: '.example.com' }),
+      );
     });
   });
 });

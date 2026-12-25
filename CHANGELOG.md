@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **No Proxy** field in Settings and in the setup wizard, for the hosts to reach without the proxy. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret; Secrets without it keep working ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+
 ### Fixed
 
+- `NO_PROXY` and `no_proxy` are no longer ignored: the hosts they list are reached without the proxy, for S3 and HuggingFace, redirects included ([supported entries](docs/user/USER_GUIDE.md#proxy)) ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+- With a proxy set, S3 services inside the cluster could not be reached. Loopback addresses and in-cluster names (`.svc`, `.cluster.local`, and service names without a dot) are now always reached directly ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+- With a proxy address that is not valid, requests were sent directly, without the proxy and without telling. They now fail with "The proxy address is not valid", except for hosts that are reached directly, and Settings and the setup wizard refuse to save such an address. Only `http://` and `https://` addresses are accepted: others that used to work, such as `tcp://`, must be changed to `http://` ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+- Proxy addresses are logged without credentials
 - Cancelling a move no longer deletes the files that were already moved. They stay at the destination, and the dialog now lists which files were moved and which were not ([#209](https://github.com/rh-ai-community-plugins/brewet/issues/209))
   - **Update the storage backend of each project**: click the pencil icon (**Edit Brewet configuration**), check the configuration and save it. Until then, cancelling a move in that project leaves all files where they are, and the dialog asks you to check both locations
 - Transfers and Hugging Face imports that use the same file now wait for each other. Before, a move could delete a file that another transfer had just written in place of its source ([#209](https://github.com/rh-ai-community-plugins/brewet/issues/209))

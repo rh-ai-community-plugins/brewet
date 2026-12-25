@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ListBucketsCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3';
 import { NodeJsClient } from '@smithy/types';
 import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
+import https from 'https';
 import axios, { AxiosRequestConfig } from 'axios';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -17,6 +18,7 @@ import {
   getProxyConfig,
   updateProxyConfig,
 } from '../../../utils/config';
+import { INVALID_PROXY, isInvalidProxyError, isValidProxy, proxyAgentFor, s3Endpoint, s3Url } from '../../../utils/proxy';
 import { updateTransferQueueConcurrency } from '../../../utils/transferQueue';
 import {
   getAllowedExtensions,
@@ -73,25 +75,18 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     let s3ClientTest: S3Client | undefined;
     try {
-      const { httpProxy, httpsProxy } = getProxyConfig();
+      const agent = proxyAgentFor(s3Url(endpoint, region), getProxyConfig());
       const s3ClientOptions: any = {
         region,
-        endpoint,
+        endpoint: s3Endpoint(endpoint),
         forcePathStyle: true,
         credentials: { accessKeyId, secretAccessKey },
       };
 
-      const agentConfig: any = {};
-      if (httpProxy) {
-        try { agentConfig.httpAgent = new HttpProxyAgent<string>(httpProxy); } catch { /* skip */ }
-      }
-      if (httpsProxy) {
-        try { agentConfig.httpsAgent = new HttpsProxyAgent<string>(httpsProxy); } catch { /* skip */ }
-      }
-      if (agentConfig.httpAgent || agentConfig.httpsAgent) {
+      if (agent) {
         s3ClientOptions.requestHandler = new NodeHttpHandler({
-          ...(agentConfig.httpAgent && { httpAgent: agentConfig.httpAgent }),
-          ...(agentConfig.httpsAgent && { httpsAgent: agentConfig.httpsAgent }),
+          httpAgent: agent,
+          httpsAgent: agent as https.Agent,
         });
       }
 
@@ -105,6 +100,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           error: error.name || 'S3ServiceException',
           message: 'S3 connection test failed',
         });
+      }
+      if (isInvalidProxyError(error)) {
+        return reply.code(500).send({ error: 'InvalidProxy', message: INVALID_PROXY });
       }
       console.error('S3 connection test failed:', error);
       reply.code(500).send({ error: 'InternalError', message: 'S3 connection test failed' });
@@ -141,21 +139,27 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     const hfToken = (body as any).hfToken as string;
     try {
-      const { httpsProxy } = getProxyConfig();
+      const whoAmIUrl = 'https://huggingface.co/api/whoami-v2';
       const axiosOptions: AxiosRequestConfig = {
         headers: { Authorization: `Bearer ${hfToken}` },
         proxy: false,
+        httpsAgent: proxyAgentFor(whoAmIUrl, getProxyConfig()),
+        // Decided again for each redirect, as the host changes
+        beforeRedirect: (options) => {
+          const agent = proxyAgentFor(options.href, getProxyConfig());
+          options.agents = { http: agent, https: agent };
+        },
       };
-      if (httpsProxy) {
-        axiosOptions.httpsAgent = new HttpsProxyAgent(httpsProxy);
-      }
 
-      const response = await axios.get('https://huggingface.co/api/whoami-v2', axiosOptions);
+      const response = await axios.get(whoAmIUrl, axiosOptions);
       reply.send({
         message: 'Connection successful',
         accessTokenDisplayName: response.data.auth?.accessToken?.displayName,
       });
     } catch (error: any) {
+      if (isInvalidProxyError(error)) {
+        return reply.code(500).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+      }
       reply.code(500).send({
         error: error.response?.data?.error || 'Hugging Face API error',
         message: error.response?.data?.error || 'Error testing Hugging Face connection',
@@ -214,7 +218,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     if (!body || typeof body !== 'object') {
       return reply.code(400).send({ error: 'BadRequest', message: 'Request body is required' });
     }
-    const { httpProxy, httpsProxy } = body as any;
+    const { httpProxy, httpsProxy, noProxy } = body as any;
     if ((httpProxy !== undefined && typeof httpProxy !== 'string') ||
         (httpsProxy !== undefined && typeof httpsProxy !== 'string')) {
       return reply.code(400).send({
@@ -222,8 +226,19 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         message: 'httpProxy and httpsProxy must be strings',
       });
     }
+    if (noProxy !== undefined && typeof noProxy !== 'string') {
+      return reply.code(400).send({ error: 'BadRequest', message: 'noProxy must be a string' });
+    }
+    if (!isValidProxy(httpProxy || '') || !isValidProxy(httpsProxy || '')) {
+      return reply.code(400).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+    }
     try {
-      updateProxyConfig(httpProxy || '', httpsProxy || '');
+      if (noProxy === undefined) {
+        // Sent by a plugin that does not know this setting: keep the current list
+        updateProxyConfig(httpProxy || '', httpsProxy || '');
+      } else {
+        updateProxyConfig(httpProxy || '', httpsProxy || '', noProxy);
+      }
       reply.send({ message: 'Settings updated successfully' });
     } catch (error) {
       console.error('Failed to update proxy settings:', error);
@@ -275,7 +290,12 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     if (!body || typeof (body as any).testUrl !== 'string') {
       return reply.code(400).send({ error: 'BadRequest', message: 'testUrl must be a string' });
     }
-    const { httpProxy, httpsProxy, testUrl } = body as any;
+    // Always through the given proxy, even for a host that NO_PROXY exempts
+    const { testUrl } = body as any;
+    const [httpProxy, httpsProxy] = [body.httpProxy, body.httpsProxy].map((value) => String(value ?? '').trim());
+    if (!isValidProxy(httpProxy) || !isValidProxy(httpsProxy)) {
+      return reply.code(400).send({ error: 'InvalidProxy', message: INVALID_PROXY });
+    }
 
     try {
       const url = new URL(testUrl);

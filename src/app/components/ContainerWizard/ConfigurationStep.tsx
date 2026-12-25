@@ -11,6 +11,9 @@ import {
   TextInput,
 } from '@patternfly/react-core';
 import { EyeIcon, EyeSlashIcon } from '@patternfly/react-icons';
+import { NoProxyHelperText } from '~/app/components/NoProxyHelperText';
+import { ProxyAddressError } from '~/app/components/ProxyAddressError';
+import { isValidProxy } from '~/app/utils/proxy';
 import type { ContainerSettings } from '~/app/types/k8s';
 
 interface ConfigurationStepProps {
@@ -70,7 +73,9 @@ export const ConfigurationStep: React.FC<ConfigurationStepProps> = ({
               value={settings.httpProxy || ''}
               onChange={(_e, v) => update('httpProxy', v)}
               placeholder="http://proxy:8080"
+              validated={isValidProxy(settings.httpProxy) ? 'default' : 'error'}
             />
+            <ProxyAddressError address={settings.httpProxy} />
           </FormGroup>
           <FormGroup label="HTTPS Proxy" fieldId="cfg-https-proxy">
             <TextInput
@@ -78,7 +83,18 @@ export const ConfigurationStep: React.FC<ConfigurationStepProps> = ({
               value={settings.httpsProxy || ''}
               onChange={(_e, v) => update('httpsProxy', v)}
               placeholder="https://proxy:8443"
+              validated={isValidProxy(settings.httpsProxy) ? 'default' : 'error'}
             />
+            <ProxyAddressError address={settings.httpsProxy} />
+          </FormGroup>
+          <FormGroup label="No Proxy" fieldId="cfg-no-proxy">
+            <TextInput
+              id="cfg-no-proxy"
+              value={settings.noProxy || ''}
+              onChange={(_e, v) => update('noProxy', v)}
+              placeholder=".example.com, 10.0.0.0/8"
+            />
+            <NoProxyHelperText />
           </FormGroup>
         </FormSection>
 

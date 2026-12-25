@@ -81,7 +81,7 @@ When you select a PVC, a mount path field appears. The default mount path is `/m
 Configure optional settings that will be applied when the container starts:
 
 - **HuggingFace** — API token for importing models from gated repositories.
-- **Proxy** — HTTP and HTTPS proxy URLs if your cluster requires a proxy for external access.
+- **Proxy** — HTTP and HTTPS proxy URLs if your cluster requires a proxy for external access, and the hosts to reach without it (see [Proxy](#proxy)).
 - **Performance** — Max concurrent transfers (1–20, default 2) and max files per page (10–1000, default 100).
 
 All fields are optional. You can change these later from the Settings page or by editing the container configuration.
@@ -334,7 +334,29 @@ Configure HTTP/HTTPS proxies for outbound connections (S3, HuggingFace):
 
 - **HTTP Proxy** — Proxy URL for HTTP connections.
 - **HTTPS Proxy** — Proxy URL for HTTPS connections.
-- **Test URL** — A URL to test proxy connectivity against (only used for the test, not saved).
+- **No Proxy** — Hosts to reach directly, without the proxy.
+- **Test URL** — A URL to test proxy connectivity against (only used for the test, not saved). The test always goes through the proxy, even if **No Proxy** lists the host.
+
+Both addresses must be `http://` or `https://` URLs, such as `http://proxy:8080`. Percent-encode special characters in a user name or password. Other addresses cannot be saved. If the Secret already holds one, the requests that need that proxy fail with "The proxy address is not valid" until you correct it here; hosts reached directly keep working.
+
+These are always reached directly, so they need no entry in **No Proxy**:
+
+- `localhost`, `127.0.0.0/8`, and `::1`.
+- Services inside the cluster: `service.project.svc`, names under `.cluster.local`, and a service name alone, without a dot. The shorter form `service.project` looks like a public domain, so it does need an entry.
+
+Separate the entries of **No Proxy** with commas or spaces:
+
+| Entry | Reached directly |
+|---|---|
+| `example.com`, `.example.com`, `*.example.com` | `example.com` and all its subdomains (case is ignored) |
+| `10.1.2.3`, `fd00::1` | That IP address |
+| `10.0.0.0/8`, `fd00::/8` | IP addresses in the range |
+| `example.com:9000`, `[fd00::1]:9000` | Only that port (80 or 443 if the URL names none) |
+| `*` | Everything |
+
+Host names are not resolved: an address or range matches only a URL written with an IP address. Other wildcards, such as `10.*`, are not supported.
+
+The list applies to S3, HuggingFace, and each redirect of a HuggingFace download. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret, next to `HTTP_PROXY` and `HTTPS_PROXY`. If the container also has a `no_proxy` variable, its entries are added to the list. A storage backend older than this setting ignores it; update its image to use it.
 
 ### Transfer Controls
 

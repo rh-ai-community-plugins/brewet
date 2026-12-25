@@ -14,10 +14,9 @@ import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { base64Decode, decodeName } from '../../../utils/encoding';
 import { getS3Config, getMaxFileSizeBytes, getHFConfig, getProxyConfig } from '../../../utils/config';
+import { isInvalidProxyError, proxyAgentFor } from '../../../utils/proxy';
 import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
@@ -585,7 +584,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         await upload.done();
         return reply.send({ message: 'Object uploaded successfully' });
       } catch (e) {
-        if (e instanceof S3ServiceException) {
+        if (e instanceof S3ServiceException || isInvalidProxyError(e)) {
           return handleS3Error(e, reply);
         }
         const err = e as Error;
@@ -676,7 +675,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
 
     const token = body.hfToken || getHFConfig();
-    const { httpProxy, httpsProxy } = getProxyConfig();
+    const proxies = getProxyConfig();
 
     const BLOCKED_HOSTNAMES = [
       'localhost', '127.0.0.1', '::1', '0.0.0.0',
@@ -728,15 +727,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           ...(includeAuth && token ? { Authorization: `Bearer ${token}` } : {}),
         },
       };
-      if (isHttps && httpsProxy) {
-        try { options.agent = new HttpsProxyAgent(httpsProxy); } catch (e) {
-          console.warn('Failed to create HTTPS proxy agent for %s: %s', httpsProxy, (e as Error).message);
-        }
-      } else if (!isHttps && httpProxy) {
-        try { options.agent = new HttpProxyAgent(httpProxy); } catch (e) {
-          console.warn('Failed to create HTTP proxy agent for %s: %s', httpProxy, (e as Error).message);
-        }
-      }
+      // Decided per request, as redirects change the host
+      options.agent = proxyAgentFor(url, proxies);
       return isHttps
         ? https.request(options, callback)
         : http.request(options, callback);

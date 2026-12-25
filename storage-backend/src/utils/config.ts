@@ -4,19 +4,19 @@ import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
 import { getApplyMd5BodyChecksumPlugin } from '@aws-sdk/middleware-apply-body-checksum';
 import http from 'http';
 import https from 'https';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
+import { INVALID_PROXY, ProxyConfig, proxyAgentFor, s3Endpoint, s3Url } from './proxy';
 
 let accessKeyId = process.env.AWS_ACCESS_KEY_ID || '';
 let secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY || '';
 let region = process.env.AWS_DEFAULT_REGION || 'us-east-1';
-let endpoint = process.env.AWS_S3_ENDPOINT || '';
+let endpoint = (process.env.AWS_S3_ENDPOINT || '').trim();
 let defaultBucket = process.env.AWS_S3_BUCKET || '';
 let hfToken = process.env.HF_TOKEN || '';
 let maxConcurrentTransfers = parseInt(process.env.MAX_CONCURRENT_TRANSFERS || '2', 10);
 let maxFilesPerPage = parseInt(process.env.MAX_FILES_PER_PAGE || '100', 10);
-let httpProxy = process.env.HTTP_PROXY || '';
-let httpsProxy = process.env.HTTPS_PROXY || '';
+let httpProxy = (process.env.HTTP_PROXY || '').trim();
+let httpsProxy = (process.env.HTTPS_PROXY || '').trim();
+let noProxy = process.env.NO_PROXY || '';
 
 export const DEFAULT_EPHEMERAL_PATH = '/opt/app-root/src/data';
 
@@ -31,10 +31,16 @@ if (isNaN(maxFileSizeGB) || maxFileSizeGB <= 0) {
   maxFileSizeGB = 20;
 }
 
+export const getProxyConfig = (): Required<ProxyConfig> => ({
+  httpProxy,
+  httpsProxy,
+  noProxy,
+});
+
 export const initializeS3Client = (): S3Client => {
   const s3ClientOptions: any = {
     region,
-    endpoint,
+    endpoint: s3Endpoint(endpoint),
     forcePathStyle: true,
     credentials: { accessKeyId, secretAccessKey },
     maxAttempts: 5,
@@ -49,38 +55,18 @@ export const initializeS3Client = (): S3Client => {
     timeout: 30000,
   };
 
-  const agentConfig: {
-    httpAgent?: HttpProxyAgent<string> | http.Agent;
-    httpsAgent?: HttpsProxyAgent<string> | https.Agent;
-  } = {};
-
-  if (httpProxy) {
-    try {
-      agentConfig.httpAgent = new HttpProxyAgent<string>(httpProxy);
-    } catch {
-      // Fall back to standard agent
-      agentConfig.httpAgent = new http.Agent(agentOptions);
-    }
-  } else {
-    agentConfig.httpAgent = new http.Agent(agentOptions);
+  try {
+    const proxyAgent = proxyAgentFor(s3Url(endpoint, region), getProxyConfig());
+    s3ClientOptions.requestHandler = new NodeHttpHandler({
+      connectionTimeout: 5000,
+      requestTimeout: 300000,
+      httpAgent: proxyAgent ?? new http.Agent(agentOptions),
+      httpsAgent: (proxyAgent as https.Agent | undefined) ?? new https.Agent(agentOptions),
+    });
+  } catch {
+    // Fail each request, not the start of the server, so that the address can be corrected
+    s3ClientOptions.requestHandler = { handle: () => Promise.reject(new Error(INVALID_PROXY)) };
   }
-
-  if (httpsProxy) {
-    try {
-      agentConfig.httpsAgent = new HttpsProxyAgent<string>(httpsProxy);
-    } catch {
-      agentConfig.httpsAgent = new https.Agent(agentOptions);
-    }
-  } else {
-    agentConfig.httpsAgent = new https.Agent(agentOptions);
-  }
-
-  s3ClientOptions.requestHandler = new NodeHttpHandler({
-    connectionTimeout: 5000,
-    requestTimeout: 300000,
-    httpAgent: agentConfig.httpAgent,
-    httpsAgent: agentConfig.httpsAgent,
-  });
 
   const client = new S3Client(s3ClientOptions) as NodeJsClient<S3Client>;
   // Minio requires Content-MD5 header for DELETE operations
@@ -101,7 +87,7 @@ export const updateS3Config = (
   accessKeyId = newAccessKeyId;
   secretAccessKey = newSecretAccessKey;
   region = newRegion;
-  endpoint = newEndpoint;
+  endpoint = newEndpoint.trim();
   defaultBucket = newDefaultBucket;
   const oldClient = s3Client;
   s3Client = initializeS3Client();
@@ -130,14 +116,15 @@ export const updateHFConfig = (newHfToken: string): void => {
   hfToken = newHfToken;
 };
 
-export const getProxyConfig = (): { httpProxy: string; httpsProxy: string } => ({
-  httpProxy,
-  httpsProxy,
-});
-
-export const updateProxyConfig = (newHttpProxy: string, newHttpsProxy: string): void => {
-  httpProxy = newHttpProxy;
-  httpsProxy = newHttpsProxy;
+/** Without `newNoProxy`, the list of hosts reached directly stays as it is */
+export const updateProxyConfig = (
+  newHttpProxy: string,
+  newHttpsProxy: string,
+  newNoProxy: string = noProxy,
+): void => {
+  httpProxy = newHttpProxy.trim();
+  httpsProxy = newHttpsProxy.trim();
+  noProxy = newNoProxy;
   const oldClient = s3Client;
   s3Client = initializeS3Client();
   oldClient.destroy();

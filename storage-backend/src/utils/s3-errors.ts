@@ -1,5 +1,6 @@
 import { S3ServiceException } from '@aws-sdk/client-s3';
 import { FastifyReply } from 'fastify';
+import { INVALID_PROXY, isInvalidProxyError } from './proxy';
 
 const KNOWN_S3_ERRORS: Record<string, string> = {
   NoSuchBucket: 'Bucket not found',
@@ -25,6 +26,9 @@ export function handleS3Error(error: unknown, reply: FastifyReply) {
       error: error.name || 'S3ServiceException',
       message: userMessage,
     });
+  }
+  if (isInvalidProxyError(error)) {
+    return reply.code(500).send({ error: 'InvalidProxy', message: INVALID_PROXY });
   }
   console.error('S3 operation failed:', error);
   return reply.code(500).send({
