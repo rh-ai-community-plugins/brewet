@@ -50,6 +50,16 @@ export interface ContainerConfig {
   settings?: ContainerSettings;
 }
 
+export interface CreateResourceResult {
+  resource: string;
+  success: boolean;
+  error?: string;
+  /** Left by an earlier setup, and used again */
+  existed?: boolean;
+  /** The saved settings are read by a new pod, so a running one does not need them */
+  newPod?: boolean;
+}
+
 /** A form saved for an existing container: only the values marked as edited are written */
 export interface ContainerUpdate extends ContainerConfig {
   edited: {

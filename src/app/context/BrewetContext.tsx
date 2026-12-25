@@ -7,7 +7,8 @@ import type { Container, EnvFromSource, EnvVar, Volume, VolumeMount } from '~/ap
 import { applySettings } from '~/app/utils/applySettings';
 import { findStorageContainer } from '~/app/utils/deploymentUpdate';
 
-export type ContainerStatus = 'none' | 'stopped' | 'running' | 'starting' | 'error';
+/** 'loading' until the Deployment of the selected project was looked for the first time */
+export type ContainerStatus = 'loading' | 'none' | 'stopped' | 'running' | 'starting' | 'error';
 
 export interface ContainerInfo {
   name: string;
@@ -91,8 +92,12 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => window.removeEventListener('focus', onFocus);
   }, [refreshAndValidate]);
 
-  const [containerStatus, setContainerStatus] = useState<ContainerStatus>('none');
-  const [containerInfo, setContainerInfo] = useState<ContainerInfo | null>(null);
+  const [readStatus, setContainerStatus] = useState<ContainerStatus>('none');
+  const [readInfo, setContainerInfo] = useState<ContainerInfo | null>(null);
+  // The project that the two belong to. They must not be taken for those of another one.
+  const [readProject, setReadProject] = useState<string | null>(null);
+  const containerStatus = readProject === selectedProject ? readStatus : 'loading';
+  const containerInfo = readProject === selectedProject ? readInfo : null;
   const [isActioning, setIsActioning] = useState(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const pollCountRef = useRef(0);
@@ -117,6 +122,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     abortControllerRef.current?.abort();
 
     if (!selectedProject) {
+      setReadProject(null);
       setContainerStatus('none');
       setContainerInfo(null);
       return;
@@ -131,6 +137,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     )
       .then((res) => {
         if (res.status === 404) {
+          setReadProject(selectedProject);
           setContainerStatus('none');
           setContainerInfo(null);
           return null;
@@ -153,6 +160,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const containers: Container[] = deployment.spec?.template?.spec?.containers ?? [];
         const primaryContainer: Partial<Container> = findStorageContainer(containers) ?? {};
 
+        setReadProject(selectedProject);
         setContainerInfo({
           name,
           namespace,
@@ -184,6 +192,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        setReadProject(selectedProject);
         setContainerStatus('error');
         setContainerInfo(null);
       });

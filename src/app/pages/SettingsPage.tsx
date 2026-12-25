@@ -639,9 +639,8 @@ const FileTypesTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   );
 };
 
-const SettingsContent: React.FC = () => {
+const SettingsContent: React.FC<{ activeTab: TabKey; setActiveTab: (tab: TabKey) => void }> = ({ activeTab, setActiveTab }) => {
   const { selectedProject } = useBrewetContext();
-  const [activeTab, setActiveTab] = useState<TabKey>('s3');
 
   if (!selectedProject) return null;
 
@@ -686,12 +685,15 @@ const SettingsContent: React.FC = () => {
   );
 };
 
-const SettingsPage: React.FC = () => (
-  <PageSection padding={{ default: 'noPadding' }} className="pf-v6-u-px-lg pf-v6-u-pb-md">
-    <ContainerRequired>
-      <SettingsContent />
-    </ContainerRequired>
-  </PageSection>
-);
+const SettingsPage: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<TabKey>('s3');
+  return (
+    <PageSection padding={{ default: 'noPadding' }} className="pf-v6-u-px-lg pf-v6-u-pb-md">
+      <ContainerRequired>
+        <SettingsContent activeTab={activeTab} setActiveTab={setActiveTab} />
+      </ContainerRequired>
+    </PageSection>
+  );
+};
 
 export default SettingsPage;

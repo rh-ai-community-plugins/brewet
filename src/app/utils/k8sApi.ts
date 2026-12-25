@@ -4,7 +4,7 @@ import { buildSettingsSecret, SETTINGS_SECRET_NAME } from '~/app/utils/k8sResour
 const MAX_ATTEMPTS = 5;
 
 interface Resource {
-  metadata: { resourceVersion?: string };
+  metadata: { resourceVersion?: string; labels?: Record<string, string> };
 }
 
 export class K8sError extends Error {
@@ -26,10 +26,30 @@ async function check(res: Response): Promise<Response> {
 }
 
 export async function readResource<T extends Resource>(url: string, signal?: AbortSignal): Promise<T> {
-  const resource = await (await check(await fetch(url, { signal }))).json();
+  const res = await check(await fetch(url, { signal }));
+  // Not JSON if it is, for example, a login page
+  const resource = await res.json().catch(() => null);
   // Without it, a write would replace whatever is there
   if (!resource?.metadata?.resourceVersion) throw new Error('Unexpected answer from the cluster');
   return resource;
+}
+
+export async function readIfExists(url: string): Promise<(Resource & { spec?: unknown }) | null> {
+  try {
+    return await readResource(url);
+  } catch (err) {
+    if (err instanceof K8sError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function createResource(url: string, body: unknown, signal?: AbortSignal): Promise<void> {
+  await check(await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  }));
 }
 
 /**
@@ -78,12 +98,7 @@ export async function updateSettingsSecret(
       if (!(err instanceof K8sError && err.status === 404)) throw err;
     }
     try {
-      await check(await fetch(secrets, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...buildSettingsSecret(namespace), stringData }),
-        signal,
-      }));
+      await createResource(secrets, { ...buildSettingsSecret(namespace), stringData }, signal);
       return;
     } catch (err) {
       // Created by someone else in between

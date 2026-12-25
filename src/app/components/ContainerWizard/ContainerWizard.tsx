@@ -18,7 +18,7 @@ import { CheckCircleIcon, ExclamationCircleIcon } from '@patternfly/react-icons'
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { useDataConnections } from '~/app/hooks/useDataConnections';
 import { usePVCs } from '~/app/hooks/usePVCs';
-import { useBrewetContainer, CreateResourceResult } from '~/app/hooks/useBrewetContainer';
+import { useBrewetContainer } from '~/app/hooks/useBrewetContainer';
 import { storageService } from '~/app/services/storageService';
 import {
   DataConnection,
@@ -27,6 +27,7 @@ import {
   ContainerConfig,
   ContainerSettings,
   ContainerUpdate,
+  CreateResourceResult,
 } from '~/app/types/k8s';
 import { applySettings } from '~/app/utils/applySettings';
 import { findDataConnection, findOtherSecrets, managedMounts } from '~/app/utils/deploymentUpdate';
@@ -74,8 +75,6 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   const [edited, setEdited] = useState<ContainerUpdate['edited']>({});
   const [isSaving, setIsSaving] = useState(false);
 
-  // After a change of project, the information about the previous one stays until the new one is read
-  const currentInfo = containerInfo?.namespace === selectedProject ? containerInfo : null;
   const dataConnectionNames = useMemo(() => dataConnections.map((dc) => dc.metadata.name), [dataConnections]);
 
   useEffect(() => {
@@ -89,14 +88,14 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   }, [isEditMode, selectedProject, attempt]);
 
   useEffect(() => {
-    if (isLoaded || !currentInfo || !savedSettings || dcLoading || pvcLoading || dcError || pvcError) return;
+    if (isLoaded || !containerInfo || !savedSettings || dcLoading || pvcLoading || dcError || pvcError) return;
 
-    const dcName = findDataConnection(currentInfo.envFrom, dataConnectionNames);
+    const dcName = findDataConnection(containerInfo.envFrom, dataConnectionNames);
     setSelectedDc(dataConnections.find((dc) => dc.metadata.name === dcName) ?? null);
 
-    const mounts = managedMounts(currentInfo, currentInfo.volumes).map(({ claimName, mount }): PvcMount => ({
+    const mounts = managedMounts(containerInfo, containerInfo.volumes).map(({ claimName, mount }): PvcMount => ({
       pvc: pvcs.find((pvc) => pvc.metadata.name === claimName)
-        ?? { metadata: { name: claimName, namespace: currentInfo.namespace }, status: { phase: 'Not found' } },
+        ?? { metadata: { name: claimName, namespace: containerInfo.namespace }, status: { phase: 'Not found' } },
       mountPath: mount.mountPath,
     }));
     setPvcMounts(mounts);
@@ -105,19 +104,19 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
     ));
     setSettings(savedSettings);
     setIsLoaded(true);
-  }, [isLoaded, currentInfo, savedSettings, dcLoading, pvcLoading, dcError, pvcError, dataConnections, dataConnectionNames, pvcs]);
+  }, [isLoaded, containerInfo, savedSettings, dcLoading, pvcLoading, dcError, pvcError, dataConnections, dataConnectionNames, pvcs]);
 
   const containerError = containerStatus === 'none'
     ? 'Brewet is not set up in this project.'
     : 'The Deployment of the storage backend could not be read.';
   const loadError = isLoaded ? null : dcError || pvcError || settingsError
-    || (!currentInfo && (containerStatus === 'none' || containerStatus === 'error') ? containerError : null);
+    || (!containerInfo && (containerStatus === 'none' || containerStatus === 'error') ? containerError : null);
 
   const handleRetry = () => {
     if (dcError) refreshDataConnections();
     if (pvcError) refreshPvcs();
     if (settingsError) setAttempt((n) => n + 1);
-    if (!currentInfo) refreshContainerStatus();
+    if (!containerInfo) refreshContainerStatus();
   };
 
   // What was edited once is always written, also after it was set back: an earlier attempt to save
@@ -191,10 +190,8 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
       return;
     }
 
-    const results = await createContainer(config);
-
-    const wasAborted = results.some((r) => r.resource === 'Operation' && r.error === 'Aborted');
-    if (wasAborted) return;
+    setIsSaving(true);
+    const results = await createContainer(config).finally(() => setIsSaving(false));
 
     const failures = results.filter((r) => !r.success);
     if (failures.length > 0) {
@@ -237,7 +234,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               <List isPlain>
                 {createResults.map((r) => (
                   <ListItem key={r.resource} icon={<CheckCircleIcon color="var(--pf-t--global--color--status--success--default)" />}>
-                    {r.resource}
+                    {r.resource}{r.existed && ' (from an earlier setup, kept)'}
                   </ListItem>
                 ))}
               </List>
@@ -303,7 +300,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               error={dcError}
               selectedConnection={selectedDc}
               onSelect={handleDcSelect}
-              otherSecrets={isEditMode ? findOtherSecrets(currentInfo?.envFrom, dataConnectionNames) : []}
+              otherSecrets={isEditMode ? findOtherSecrets(containerInfo?.envFrom, dataConnectionNames) : []}
             />
           </WizardStep>
           <WizardStep

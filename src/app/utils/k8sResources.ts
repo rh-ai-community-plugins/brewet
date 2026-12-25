@@ -21,6 +21,15 @@ export function validateMountPath(path: string, existingPaths: string[]): string
   return null;
 }
 
+/** A name for the volume of a PVC. PVC names can be longer than those of volumes, and have dots. */
+export function volumeName(pvcName: string, taken: string[]): string {
+  const base = `pvc-${pvcName.replace(/\./g, '-')}`;
+  const cut = (suffix: string) => base.slice(0, 63 - suffix.length).replace(/-+$/, '') + suffix;
+  let name = cut('');
+  for (let i = 2; taken.includes(name); i++) name = cut(`-${i}`);
+  return name;
+}
+
 export function buildDeployment(
   namespace: string,
   config: ContainerConfig,
@@ -32,7 +41,7 @@ export function buildDeployment(
 
   config.pvcMounts.forEach(({ pvc, mountPath }) => {
     const pvcName = pvc.metadata.name;
-    const volName = `pvc-${pvcName}`.slice(0, 63);
+    const volName = volumeName(pvcName, volumes.map(({ name }) => name));
     volumes.push({ name: volName, persistentVolumeClaim: { claimName: pvcName } });
     volumeMounts.push({ name: volName, mountPath });
     localStoragePaths.push(mountPath);

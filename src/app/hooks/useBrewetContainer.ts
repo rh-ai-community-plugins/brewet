@@ -1,17 +1,10 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { useBrewetContext } from '~/app/context/BrewetContext';
-import { ContainerConfig, ContainerUpdate, Deployment } from '~/app/types/k8s';
+import { ContainerConfig, ContainerUpdate, CreateResourceResult, Deployment } from '~/app/types/k8s';
 import { startsNewPod, updateDeployment } from '~/app/utils/deploymentUpdate';
 import { findMissingSecrets, readResource, replaceResource, updateSettingsSecret } from '~/app/utils/k8sApi';
-import {
-  buildDeployment,
-  buildService,
-  buildNetworkPolicy,
-  buildSettingsSecret,
-  settingsToStringData,
-  DEPLOYMENT_NAME,
-  SETTINGS_SECRET_NAME,
-} from '~/app/utils/k8sResources';
+import { DEPLOYMENT_NAME, SETTINGS_SECRET_NAME, settingsToStringData } from '~/app/utils/k8sResources';
+import { setUpContainer } from '~/app/utils/setupContainer';
 
 const BFF_BASE = process.env.BFF_BASE_URL || '/brewet/api';
 let bffNamespaceCache: string | null = null;
@@ -31,14 +24,6 @@ async function fetchBffNamespace(): Promise<string> {
     // BFF unreachable (e.g. local dev without BFF running)
   }
   return 'cp-brewet';
-}
-
-export interface CreateResourceResult {
-  resource: string;
-  success: boolean;
-  error?: string;
-  /** The saved settings are read by a new pod, so a running one does not need them */
-  newPod?: boolean;
 }
 
 /** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
@@ -172,103 +157,21 @@ export function useBrewetContainer() {
     }
   }, [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning]);
 
+  // Neither is cancelled when the form is closed, because that could leave them half done
   const createContainer = useCallback(
     async (config: ContainerConfig): Promise<CreateResourceResult[]> => {
       if (!selectedProject) return [];
-
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
       setIsActioning(true);
-
-      const ns = encodeURIComponent(selectedProject);
-      const results: CreateResourceResult[] = [];
-      const createdUrls: string[] = [];
-
-      const bffNamespace = await fetchBffNamespace();
-
-      const resourceSpecs = [
-        {
-          name: 'Secret',
-          createUrl: `/api/k8s/api/v1/namespaces/${ns}/secrets`,
-          deleteUrl: `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`,
-          body: buildSettingsSecret(selectedProject, config.settings),
-        },
-        {
-          name: 'Deployment',
-          createUrl: `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments`,
-          deleteUrl: `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`,
-          body: buildDeployment(selectedProject, config),
-        },
-        {
-          name: 'Service',
-          createUrl: `/api/k8s/api/v1/namespaces/${ns}/services`,
-          deleteUrl: `/api/k8s/api/v1/namespaces/${ns}/services/${DEPLOYMENT_NAME}`,
-          body: buildService(selectedProject),
-        },
-        {
-          name: 'NetworkPolicy',
-          createUrl: `/api/k8s/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`,
-          deleteUrl: `/api/k8s/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies/${DEPLOYMENT_NAME}-ingress`,
-          body: buildNetworkPolicy(selectedProject, bffNamespace),
-        },
-      ];
-
       try {
-        for (const { name, createUrl, deleteUrl, body } of resourceSpecs) {
-          let res = await fetch(createUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          });
-          if (res.status === 409) {
-            res = await fetch(deleteUrl, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(body),
-              signal: controller.signal,
-            });
-          }
-          if (!res.ok) {
-            const text = await res.text().catch(() => '');
-            results.push({ resource: name, success: false, error: `${res.status}: ${text}` });
-            // Rollback previously created resources (no signal — must not be cancellable)
-            for (const url of createdUrls.reverse()) {
-              await fetch(url, { method: 'DELETE' }).catch(() => {});
-            }
-            break;
-          }
-          results.push({ resource: name, success: true });
-          createdUrls.push(deleteUrl);
-        }
-        if (results.every((r) => r.success)) {
-          scheduleRefresh();
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          results.push({ resource: 'Operation', success: false, error: 'Aborted' });
-          for (const url of [...createdUrls].reverse()) {
-            await fetch(url, { method: 'DELETE' }).catch(() => {});
-          }
-          return results;
-        }
-        console.error('Create operation failed:', err);
-        // Best-effort rollback
-        for (const url of createdUrls.reverse()) {
-          await fetch(url, { method: 'DELETE' }).catch(() => {});
-        }
-        refreshContainerStatus();
+        return await setUpContainer(selectedProject, config, await fetchBffNamespace());
       } finally {
+        refreshContainerStatus();
         setIsActioning(false);
       }
-
-      return results;
     },
-    [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
+    [selectedProject, refreshContainerStatus, setIsActioning],
   );
 
-  // Not cancelled when the form is closed: stopping between the two writes would leave it half done
   const updateContainer = useCallback(
     async (update: ContainerUpdate): Promise<CreateResourceResult[]> => {
       if (!selectedProject) return [];

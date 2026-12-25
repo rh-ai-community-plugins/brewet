@@ -85,6 +85,10 @@ export class FakeCluster {
       this.objects.set(path, this.stored(body));
       return { status: 200, body: this.get(path) };
     }
+    if (method === 'DELETE') {
+      if (!this.objects.delete(path)) return failure(404, `${path} not found`);
+      return { status: 200, body: { kind: 'Status', status: 'Success' } };
+    }
     return failure(405, 'not supported');
   }
 
@@ -106,6 +110,8 @@ export const paths = (ns: string) => ({
   deployment: `/apis/apps/v1/namespaces/${ns}/deployments/brewet-storage-backend`,
   secret: `/api/v1/namespaces/${ns}/secrets/brewet-storage-backend-settings`,
   secrets: `/api/v1/namespaces/${ns}/secrets`,
+  service: `/api/v1/namespaces/${ns}/services/brewet-storage-backend`,
+  networkPolicy: `/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies/brewet-storage-backend-ingress`,
   pvcs: `/api/v1/namespaces/${ns}/persistentvolumeclaims`,
 });
 

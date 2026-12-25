@@ -6,7 +6,7 @@ import type {
   PodSpec,
   VolumeMount,
 } from '~/app/types/k8s';
-import { CONTAINER_IMAGE_DEFAULT, CONTAINER_NAME, SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
+import { CONTAINER_IMAGE_DEFAULT, CONTAINER_NAME, SETTINGS_SECRET_NAME, volumeName } from '~/app/utils/k8sResources';
 
 const PATHS_VARIABLE = 'LOCAL_STORAGE_PATHS';
 
@@ -67,11 +67,7 @@ function addVolume(pod: PodSpec, claimName: string): string {
     ({ persistentVolumeClaim: claim }) => claim?.claimName === claimName && !claim.readOnly,
   );
   if (existing) return existing.name;
-  const base = `pvc-${claimName}`;
-  let name = base.slice(0, 63);
-  for (let i = 2; pod.volumes.some((volume) => volume.name === name); i++) {
-    name = `${base.slice(0, 60)}-${i}`;
-  }
+  const name = volumeName(claimName, pod.volumes.map((volume) => volume.name));
   pod.volumes.push({ name, persistentVolumeClaim: { claimName } });
   return name;
 }

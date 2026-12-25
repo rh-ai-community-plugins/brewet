@@ -94,6 +94,8 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 ![wizard-create.png](img/wizard-create.png)
 
+If the setup fails, what it created is removed again, and the message tells the reason. You can then click **Create** again. Objects that were in the project before are never replaced or deleted: a Secret, Service or NetworkPolicy left by an earlier Brewet setup is used again (values you enter in the wizard are added to that Secret), and the setup stops with a message if an object with the same name does not fit.
+
 ### Starting and stopping
 
 - **Start Brewet** — Scales the deployment to one replica. The status changes to "Starting" and then "Running" once the pod is ready.
