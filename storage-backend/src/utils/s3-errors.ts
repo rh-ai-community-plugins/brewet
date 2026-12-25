@@ -14,6 +14,10 @@ const KNOWN_S3_ERRORS: Record<string, string> = {
   InvalidBucketName: 'Invalid bucket name',
 };
 
+/** Plain words for an S3 error code */
+export const describeS3Error = (code: string | undefined): string =>
+  (code && (KNOWN_S3_ERRORS[code] || code)) || 'unknown error';
+
 export function handleS3Error(error: unknown, reply: FastifyReply) {
   if (error instanceof S3ServiceException) {
     const statusCode = error.$metadata?.httpStatusCode || 500;

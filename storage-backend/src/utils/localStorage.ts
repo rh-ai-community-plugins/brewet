@@ -47,6 +47,13 @@ export class NotFoundError extends Error {
   }
 }
 
+export class ProtectedPathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProtectedPathError';
+  }
+}
+
 export async function validatePath(locationId: string, relativePath = ''): Promise<string> {
   // 1. Parse location index from ID
   const match = locationId.match(/^local-(\d+)$/);
@@ -122,7 +129,7 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
         } catch (ancestorError: any) {
           if (ancestorError.code !== 'ENOENT') {
             if (ancestorError.code === 'EACCES') {
-              throw new PermissionError(`Permission denied: ${current}`);
+              throw new PermissionError(`Permission denied: ${relativePath}`);
             }
             throw new StorageError(`Failed to resolve path: ${ancestorError.message}`);
           }
@@ -134,7 +141,7 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
         try {
           resolvedAncestor = await fs.realpath(normalizedBase);
         } catch {
-          throw new NotFoundError(`Base storage path not found: ${normalizedBase}`);
+          throw new NotFoundError('Storage location not found');
         }
       }
 
@@ -148,13 +155,13 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
       return path.join(resolvedAncestor, ...pendingSegments);
     }
     if (error.code === 'EACCES') {
-      throw new PermissionError(`Permission denied: ${joinedPath}`);
+      throw new PermissionError(`Permission denied: ${relativePath}`);
     }
     throw new StorageError(`Failed to resolve path: ${error.message}`);
   }
 
   if (!resolvedPath.startsWith(normalizedBase + path.sep) && resolvedPath !== normalizedBase) {
-    throw new SecurityError(`Path escapes allowed directory: ${relativePath} -> ${resolvedPath}`);
+    throw new SecurityError(`Path escapes allowed directory: ${relativePath}`);
   }
 
   return resolvedPath;
@@ -296,7 +303,24 @@ export async function createDirectory(absolutePath: string): Promise<void> {
   }
 }
 
+/** Refuses a path that is a storage location, or a directory that holds one */
+async function refuseStorageLocation(absolutePath: string): Promise<void> {
+  const target = path.resolve(absolutePath);
+  for (const location of getLocalStoragePaths()) {
+    const root = await fs.realpath(location).catch(() => path.resolve(location));
+    if (root === target) {
+      throw new ProtectedPathError('A storage location cannot be deleted.');
+    }
+    if (root.startsWith(target + path.sep)) {
+      throw new ProtectedPathError('This folder contains a storage location and cannot be deleted.');
+    }
+  }
+}
+
+/** @param absolutePath - Path returned by `validatePath`, so with its symlinks resolved */
 export async function deleteFileOrDirectory(absolutePath: string): Promise<number> {
+  await refuseStorageLocation(absolutePath);
+
   try {
     const stats = await fs.stat(absolutePath);
 
@@ -311,10 +335,10 @@ export async function deleteFileOrDirectory(absolutePath: string): Promise<numbe
     }
   } catch (error: any) {
     if (error.code === 'ENOENT') {
-      throw new NotFoundError(`File not found: ${absolutePath}`);
+      throw new NotFoundError('File not found');
     }
     if (error.code === 'EACCES') {
-      throw new PermissionError(`Permission denied: ${absolutePath}`);
+      throw new PermissionError('Permission denied');
     }
     throw new StorageError(`Failed to delete: ${error.message}`);
   }
