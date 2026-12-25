@@ -1,90 +1,101 @@
+/**
+ * A small S3 server that really stores keys, so that tests use the real S3 client and see
+ * which objects are left afterwards. Bucket names are not looked at.
+ */
 import http from 'http';
 import { AddressInfo } from 'net';
 
-type Operation = 'create' | 'part' | 'complete' | 'abort' | 'put';
+const xml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const unxml = (text: string) =>
+  text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
 
-/** An S3 server that keeps what it is sent in memory, including unfinished multipart uploads. */
 export class FakeS3 {
-  readonly objects = new Map<string, Buffer>();
-  readonly unfinished = new Map<string, Map<number, Buffer>>();
-  readonly calls: Operation[] = [];
-  partSizes: number[] = [];
-  /** Answers an operation with an S3 error, when it returns the status and code of one */
-  fail: (operation: Operation) => [number, string] | undefined = () => undefined;
+  stored = new Set<string>();
+  /** Every request received, as "METHOD /bucket/key" */
+  received: string[] = [];
+  /** Keys that a bulk delete refuses, with the error code it answers */
+  locked = new Map<string, string>();
+  /** Listings are paged by this many keys */
+  pageSize = 1000;
+  /** Number of the bulk delete request from which they are refused as a whole */
+  failingBatch = Infinity;
+  private batches = 0;
 
-  private nextId = 1;
-  private readonly server = http.createServer((req, res) => {
+  private server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => this.answer(req, Buffer.concat(chunks), res));
+    req.on('end', () => this.answer(req, res, Buffer.concat(chunks).toString()));
   });
 
+  reset(keys: string[]): void {
+    this.stored = new Set(keys);
+    this.received = [];
+    this.locked = new Map();
+    this.pageSize = 1000;
+    this.failingBatch = Infinity;
+    this.batches = 0;
+  }
+
+  /** @returns The endpoint */
   async start(): Promise<string> {
     await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
     return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
   }
 
-  stop(): Promise<unknown> {
+  async stop(): Promise<void> {
     this.server.closeAllConnections();
-    return new Promise((resolve) => this.server.close(resolve));
+    await new Promise((resolve) => this.server.close(resolve));
   }
 
-  reset(): void {
-    this.objects.clear();
-    this.unfinished.clear();
-    this.calls.length = 0;
-    this.partSizes = [];
-    this.fail = () => undefined;
-  }
+  private answer(req: http.IncomingMessage, res: http.ServerResponse, body: string): void {
+    // Not `new URL()`, which would resolve `.` and `..`
+    const [rawPath, query = ''] = (req.url as string).split('?');
+    const params = new URLSearchParams(query);
+    const path = decodeURIComponent(rawPath);
+    const key = path.split('/').slice(2).join('/');
+    this.received.push(`${req.method} ${path}`);
+    res.setHeader('ETag', '"etag"');
 
-  private answer(req: http.IncomingMessage, body: Buffer, res: http.ServerResponse): void {
-    const url = new URL(req.url!, 'http://s3');
-    const key = decodeURIComponent(url.pathname.slice(1));
-    const uploadId = url.searchParams.get('uploadId') ?? '';
-    const parts = this.unfinished.get(uploadId);
-    const xml = (status: number, content: string) => {
-      res.writeHead(status, { 'content-type': 'application/xml' });
-      res.end(`<?xml version="1.0"?>${content}`);
-    };
-
-    const operation: Operation | undefined =
-      req.method === 'POST' ? (uploadId ? 'complete' : 'create')
-      : req.method === 'PUT' ? (uploadId ? 'part' : 'put')
-      : req.method === 'DELETE' && uploadId ? 'abort'
-      : undefined;
-    if (!operation) return xml(501, '<Error><Code>NotImplemented</Code></Error>');
-
-    this.calls.push(operation);
-    const failure = this.fail(operation);
-    if (failure) return xml(failure[0], `<Error><Code>${failure[1]}</Code></Error>`);
-    if (uploadId && !parts) return xml(404, '<Error><Code>NoSuchUpload</Code></Error>');
-
-    switch (operation) {
-      case 'create': {
-        const id = `upload-${this.nextId++}`;
-        this.unfinished.set(id, new Map());
-        return xml(200, `<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
-      }
-      case 'part': {
-        const number = Number(url.searchParams.get('partNumber'));
-        parts!.set(number, body);
-        this.partSizes[number - 1] = body.length;
-        res.setHeader('etag', `"${number}"`);
-        res.end();
+    if (params.get('list-type') === '2') {
+      const prefix = params.get('prefix') ?? '';
+      const after = params.get('continuation-token') ?? '';
+      const matches = [...this.stored].sort().filter((k) => k.startsWith(prefix) && k > after);
+      const page = matches.slice(0, this.pageSize);
+      const truncated = matches.length > page.length;
+      res.end(
+        `<ListBucketResult><IsTruncated>${truncated}</IsTruncated>` +
+          page.map((k) => `<Contents><Key>${xml(k)}</Key></Contents>`).join('') +
+          (truncated ? `<NextContinuationToken>${xml(page[page.length - 1])}</NextContinuationToken>` : '') +
+          '</ListBucketResult>',
+      );
+    } else if (params.has('delete')) {
+      const keys = [...body.matchAll(/<Key>(.*?)<\/Key>/gs)].map((m) => unxml(m[1]));
+      if (++this.batches >= this.failingBatch || keys.length > 1000) {
+        res.writeHead(403).end('<Error><Code>AccessDenied</Code><Message>no</Message></Error>');
         return;
       }
-      case 'complete':
-        this.objects.set(key, Buffer.concat([...parts!].sort(([a], [b]) => a - b).map(([, part]) => part)));
-        this.unfinished.delete(uploadId);
-        return xml(200, '<CompleteMultipartUploadResult/>');
-      case 'abort':
-        this.unfinished.delete(uploadId);
-        res.writeHead(204).end();
-        return;
-      case 'put':
-        this.objects.set(key, body);
-        res.setHeader('etag', '"put"');
-        res.end();
+      keys.filter((k) => !this.locked.has(k)).forEach((k) => this.stored.delete(k));
+      const errors = keys.filter((k) => this.locked.has(k));
+      res.end(
+        `<DeleteResult>${errors
+          .map((k) => `<Error><Key>${xml(k)}</Key><Code>${this.locked.get(k)}</Code></Error>`)
+          .join('')}</DeleteResult>`,
+      );
+    } else if (req.method === 'DELETE') {
+      this.stored.delete(key);
+      res.writeHead(204).end();
+    } else if (req.method === 'PUT') {
+      this.stored.add(key);
+      res.end();
+    } else if (this.stored.has(key)) {
+      res.end('data');
+    } else {
+      res.writeHead(404).end('<Error><Code>NoSuchKey</Code></Error>');
     }
   }
 }

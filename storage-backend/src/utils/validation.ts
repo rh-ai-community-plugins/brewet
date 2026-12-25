@@ -1,4 +1,4 @@
-import { base64Decode } from './encoding';
+import { decodeName } from './encoding';
 
 export function validateBucketName(bucketName: string | undefined): string | null {
   if (!bucketName || typeof bucketName !== 'string' || bucketName === '') {
@@ -52,14 +52,9 @@ export function validateAndDecodePrefix(prefix: string | undefined): {
   if (typeof prefix !== 'string' || prefix.length > 2048) {
     return { decoded: '', error: 'Prefix parameter is invalid.' };
   }
-  if (!/^[A-Za-z0-9+/\-_]*=*$/.test(prefix)) {
-    return { decoded: '', error: 'Prefix is not valid base64.' };
-  }
 
-  let decoded: string;
-  try {
-    decoded = base64Decode(prefix);
-  } catch {
+  const decoded = decodeName(prefix);
+  if (decoded === null) {
     return { decoded: '', error: 'Prefix is not valid base64.' };
   }
 

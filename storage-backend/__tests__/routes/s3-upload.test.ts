@@ -17,7 +17,7 @@ import {
   updateProxyConfig,
   updateS3Config,
 } from '../../src/utils/config';
-import { FakeS3 } from '../helpers/fakeS3';
+import { FakeS3 } from '../helpers/fakeUploadS3';
 import { checksum, encodeName, MiB, startUpload, UploadOptions, waitFor } from '../helpers/upload';
 
 const LIMIT = 12 * MiB; // above the 5 MiB part size, so that a multipart upload is used
