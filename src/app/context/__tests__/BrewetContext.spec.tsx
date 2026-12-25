@@ -518,4 +518,24 @@ describe('BrewetContext', () => {
     });
     expect(localStorage.getItem('brewet.selected-project')).toBe('bravo');
   });
+
+  it.each([
+    ['sends the saved NO_PROXY', { NO_PROXY: btoa('.example.com') }, { httpProxy: '', httpsProxy: '', noProxy: '.example.com' }],
+    ['sends an emptied NO_PROXY', { NO_PROXY: '' }, { httpProxy: '', httpsProxy: '', noProxy: '' }],
+    ['leaves NO_PROXY alone if the secret has none', {}, { httpProxy: '', httpsProxy: '' }],
+  ])('when Brewet is running, %s to the backend', async (_name, data, expected) => {
+    const sent: Record<string, unknown>[] = [];
+    global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith('/settings/proxy')) sent.push(JSON.parse(init!.body as string));
+      const body = url.includes('/secrets/')
+        ? { data }
+        : { metadata: { name: 'b', namespace: 'test-ns' }, spec: { replicas: 1 }, status: { readyReplicas: 1 } };
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body), text: () => Promise.resolve('') });
+    });
+    const { result } = renderHook(() => useBrewetContext(), { wrapper });
+
+    await act(async () => { result.current.setSelectedProject('test-ns'); });
+
+    await waitFor(() => expect(sent).toEqual([expected]));
+  });
 });

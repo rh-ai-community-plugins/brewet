@@ -212,6 +212,7 @@ const UploadModal: React.FC<UploadModalProps> = ({
                       : upload.status === 'cancelled' ? 'warning'
                       : undefined
                   }
+                  progressHelperText={upload.status === 'error' ? upload.error : undefined}
                 />
               ))}
             </MultipleFileUploadStatus>

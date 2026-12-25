@@ -81,7 +81,7 @@ When you select a PVC, a mount path field appears. The default mount path is `/m
 Configure optional settings that will be applied when the container starts:
 
 - **HuggingFace** — API token for importing models from gated repositories.
-- **Proxy** — HTTP and HTTPS proxy URLs if your cluster requires a proxy for external access.
+- **Proxy** — HTTP and HTTPS proxy URLs if your cluster requires a proxy for external access, and the hosts to reach without it (see [Proxy](#proxy)).
 - **Performance** — Max concurrent transfers (1–20, default 2) and max files per page (10–1000, default 100).
 
 All fields are optional. You can change these later from the Settings page or by editing the container configuration.
@@ -102,6 +102,10 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 ### Editing configuration
 
 Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration.
+
+### Updating the storage backend
+
+Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. The storage backend restarts with the version that belongs to the plugin; running transfers are interrupted, so wait for them to finish first.
 
 ### Deleting Brewet
 
@@ -145,10 +149,14 @@ Each file shows its upload status:
 - **Pending** — Queued, not yet started
 - **Uploading** — Transfer in progress
 - **Done** — Upload completed successfully
-- **Error** — Upload failed
+- **Error** — Upload failed; the reason is shown below the file, and the other files are still uploaded
 - **Cancelled** — Upload was cancelled by the user
 
 If the server is busy, the window says that it is waiting, and the upload continues by itself.
+
+A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
+
+While a file is being uploaded to a PVC, it is kept in the destination folder under a hidden name (`.brewet-upload-<id>.tmp`). If the storage backend is stopped at that moment, this file stays there. It appears in the file listing after an hour and can be deleted.
 
 Click **Cancel Upload** to abort all remaining uploads. The modal cannot be closed while uploads are active. When you close the modal after uploads finish, the file listing refreshes automatically.
 
@@ -267,6 +275,14 @@ A progress bar shows the number of files transferred and total bytes. The curren
 
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer completes, the Storage Browser file listing refreshes automatically.
 
+When you cancel a move, files that were already moved stay at the destination, because their source is gone. Files that were not moved stay at the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
+
+When you cancel a copy, the files already copied are removed from the destination. The dialog tells you if some copies could not be removed.
+
+A file that another transfer or import is using waits until that one is done. The other files continue meanwhile.
+
+If the dialog says that the project runs an older storage backend, it cannot tell which files were moved and removes nothing. Update the storage backend as described in [Updating the storage backend](#updating-the-storage-backend).
+
 ## Storage Management
 
 The Storage Management page provides an overview of all storage locations in the selected project.
@@ -324,7 +340,29 @@ Configure HTTP/HTTPS proxies for outbound connections (S3, HuggingFace):
 
 - **HTTP Proxy** — Proxy URL for HTTP connections.
 - **HTTPS Proxy** — Proxy URL for HTTPS connections.
-- **Test URL** — A URL to test proxy connectivity against (only used for the test, not saved).
+- **No Proxy** — Hosts to reach directly, without the proxy.
+- **Test URL** — A URL to test proxy connectivity against (only used for the test, not saved). The test always goes through the proxy, even if **No Proxy** lists the host.
+
+Both addresses must be `http://` or `https://` URLs, such as `http://proxy:8080`. Percent-encode special characters in a user name or password. Other addresses cannot be saved. If the Secret already holds one, the requests that need that proxy fail with "The proxy address is not valid" until you correct it here; hosts reached directly keep working.
+
+These are always reached directly, so they need no entry in **No Proxy**:
+
+- `localhost`, `127.0.0.0/8`, and `::1`.
+- Services inside the cluster: `service.project.svc`, names under `.cluster.local`, and a service name alone, without a dot. The shorter form `service.project` looks like a public domain, so it does need an entry.
+
+Separate the entries of **No Proxy** with commas or spaces:
+
+| Entry | Reached directly |
+|---|---|
+| `example.com`, `.example.com`, `*.example.com` | `example.com` and all its subdomains (case is ignored) |
+| `10.1.2.3`, `fd00::1` | That IP address |
+| `10.0.0.0/8`, `fd00::/8` | IP addresses in the range |
+| `example.com:9000`, `[fd00::1]:9000` | Only that port (80 or 443 if the URL names none) |
+| `*` | Everything |
+
+Host names are not resolved: an address or range matches only a URL written with an IP address. Other wildcards, such as `10.*`, are not supported.
+
+The list applies to S3, HuggingFace, and each redirect of a HuggingFace download. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret, next to `HTTP_PROXY` and `HTTPS_PROXY`. If the container also has a `no_proxy` variable, its entries are added to the list. A storage backend older than this setting ignores it; update its image to use it.
 
 ### Transfer Controls
 
