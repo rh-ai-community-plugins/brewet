@@ -437,6 +437,37 @@ describe('StorageBrowser', () => {
       });
       expect(screen.getByText('Go to Storage Management')).toBeInTheDocument();
     });
+
+    it('should show an error with a retry when the request failed', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      mockStorageService.getLocations.mockRejectedValue(new Error('Too many requests'));
+      render(<StorageBrowser />);
+
+      expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+      expect(screen.queryByText('No storage locations found')).not.toBeInTheDocument();
+
+      mockStorageService.refreshLocations.mockRejectedValueOnce(new Error('Still too many'));
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Still too many')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('readme.txt')).toBeInTheDocument();
+      expect(screen.queryByText('Still too many')).not.toBeInTheDocument();
+    });
+
+    it('should show the locations it has, and why others are missing', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      mockStorageService.getLocations.mockResolvedValue({
+        locations: mockLocations,
+        s3Connected: true,
+        error: 'Too many requests',
+      });
+      render(<StorageBrowser />);
+
+      expect(await screen.findByText('readme.txt')).toBeInTheDocument();
+      expect(screen.getByText('Too many requests')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    });
   });
 
   describe('Search', () => {

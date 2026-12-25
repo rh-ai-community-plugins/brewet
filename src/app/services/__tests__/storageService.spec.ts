@@ -132,6 +132,47 @@ describe('storageService', () => {
     });
   });
 
+  describe('getLocations, when a request fails', () => {
+    const refusal = new Error('Too many requests');
+    const answer = (buckets: unknown, local: unknown) =>
+      mockApiClient.get.mockImplementation(async (_ns, path) => {
+        const result = path === '/buckets' ? buckets : local;
+        if (result instanceof Error) throw result;
+        return result;
+      });
+
+    it.each([
+      ['both requests', refusal, refusal],
+      ['the request for buckets', refusal, { locations: [] }],
+      ['the request for PVCs', { buckets: [], s3Connected: true }, refusal],
+    ])('rejects when %s failed and there is nothing to show', async (_label, buckets, local) => {
+      answer(buckets, local);
+
+      await expect(storageService.getLocations('test-ns')).rejects.toBe(refusal);
+    });
+
+    it('says why some locations are missing, and asks again the next time', async () => {
+      answer(refusal, { locations: mockLocalLocations });
+      expect((await storageService.getLocations('test-ns')).error).toBe('Too many requests');
+
+      setupDefaultMocks();
+
+      const result = await storageService.getLocations('test-ns');
+      expect(result.locations).toHaveLength(4);
+      expect(result.error).toBeUndefined();
+    });
+
+    it('rejects with an AbortError when it was aborted', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      answer(refusal, refusal);
+
+      await expect(storageService.getLocations('test-ns', controller.signal)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    });
+  });
+
   describe('refreshLocations', () => {
     it('should clear cache and re-fetch', async () => {
       setupDefaultMocks();

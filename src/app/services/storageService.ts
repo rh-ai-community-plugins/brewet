@@ -101,6 +101,7 @@ class StorageService {
   private locationsCache: LocationsResult | null = null;
   private cacheNamespace: string | null = null;
 
+  /** Rejects if a request failed and there is nothing to show. If there is, `error` tells about it. */
   async getLocations(namespace: string, signal?: AbortSignal): Promise<LocationsResult> {
     if (this.locationsCache && this.cacheNamespace === namespace) {
       return this.locationsCache;
@@ -110,6 +111,8 @@ class StorageService {
       apiClient.get<BucketsList>(namespace, '/buckets', signal),
       apiClient.get<{ locations: LocalStorageLocation[] }>(namespace, '/local/locations', signal),
     ]);
+
+    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
 
     const locations: StorageLocation[] = [];
     let s3Connected = false;
@@ -139,6 +142,13 @@ class StorageService {
           error: loc.error,
         });
       }
+    }
+
+    const failure = [bucketsResult, localResult].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failure) {
+      if (locations.length === 0) throw failure.reason;
+      const error = failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
+      return { locations, s3Connected, error };
     }
 
     const result: LocationsResult = { locations, s3Connected };

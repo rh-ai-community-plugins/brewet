@@ -61,6 +61,8 @@ const StorageManagementContent: React.FC = () => {
   const [s3Connected, setS3Connected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /** Why some locations are missing from the table. */
+  const [partialError, setPartialError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -95,6 +97,7 @@ const StorageManagementContent: React.FC = () => {
         if (activeProjectRef.current !== project) return;
         setLocations(result.locations);
         setS3Connected(result.s3Connected);
+        setPartialError(result.error ?? null);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (activeProjectRef.current !== project) return;
@@ -211,7 +214,16 @@ const StorageManagementContent: React.FC = () => {
 
   if (error) {
     return (
-      <Alert variant="danger" title="Error loading storage locations" isInline>
+      <Alert
+        variant="danger"
+        title="Error loading storage locations"
+        isInline
+        actionLinks={
+          <Button variant="link" isInline onClick={() => loadData()}>
+            Retry
+          </Button>
+        }
+      >
         {error}
       </Alert>
     );
@@ -219,6 +231,20 @@ const StorageManagementContent: React.FC = () => {
 
   return (
     <>
+      {partialError && (
+        <Alert
+          variant="danger"
+          title="Could not load all storage locations"
+          isInline
+          actionLinks={
+            <Button variant="link" isInline onClick={() => loadData(true)}>
+              Retry
+            </Button>
+          }
+        >
+          {partialError}
+        </Alert>
+      )}
       <Toolbar>
         <ToolbarContent>
           <ToolbarItem>

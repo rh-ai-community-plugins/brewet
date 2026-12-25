@@ -52,6 +52,7 @@ const StorageBrowser: React.FC = () => {
     locations,
     s3Connected,
     locationsLoading,
+    locationsError,
     refreshLocations,
   } = useStorageLocations({ selectedProject, locationId });
 
@@ -65,7 +66,6 @@ const StorageBrowser: React.FC = () => {
     sortedFiles,
     filesLoading,
     filesError,
-    setFilesError,
     searchText,
     setSearchText,
     searchMode,
@@ -247,13 +247,9 @@ const StorageBrowser: React.FC = () => {
 
   // Refresh
   const handleRefresh = useCallback(() => {
-    refreshLocations().catch((err: unknown) => {
-      setFilesError(
-        err instanceof Error ? err.message : 'Failed to refresh storage locations.',
-      );
-    });
+    void refreshLocations();
     reloadFiles();
-  }, [refreshLocations, reloadFiles, setFilesError]);
+  }, [refreshLocations, reloadFiles]);
 
   if (locationsLoading) {
     return (
@@ -262,6 +258,27 @@ const StorageBrowser: React.FC = () => {
       </Bullseye>
     );
   }
+
+  const locationsAlert = locationsError && (
+    <Alert
+      variant="danger"
+      title={
+        locations.length === 0
+          ? 'Could not load the storage locations'
+          : 'Could not load all storage locations'
+      }
+      isInline
+      actionLinks={
+        <Button variant="link" isInline onClick={handleRefresh}>
+          Retry
+        </Button>
+      }
+    >
+      {locationsError}
+    </Alert>
+  );
+
+  if (locations.length === 0 && locationsAlert) return locationsAlert;
 
   if (locations.length === 0) {
     return (
@@ -291,6 +308,7 @@ const StorageBrowser: React.FC = () => {
 
   return (
     <>
+      {locationsAlert}
       <LocationToolbar
         locations={locations}
         selectedLocation={selectedLocation}
