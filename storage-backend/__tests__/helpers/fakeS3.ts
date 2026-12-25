@@ -16,6 +16,10 @@ const unxml = (text: string) =>
 
 export class FakeS3 {
   stored = new Set<string>();
+  /** Contents of the stored keys that hold something else than "data" */
+  contents = new Map<string, Buffer>();
+  /** Answers the reading of a stored object, in place of this server */
+  answerObject?: (res: http.ServerResponse, content: Buffer) => void;
   /** Every request received, as "METHOD /bucket/key" */
   received: string[] = [];
   /** Keys that a bulk delete refuses, with the error code it answers */
@@ -34,6 +38,8 @@ export class FakeS3 {
 
   reset(keys: string[]): void {
     this.stored = new Set(keys);
+    this.contents = new Map();
+    this.answerObject = undefined;
     this.received = [];
     this.locked = new Map();
     this.pageSize = 1000;
@@ -93,7 +99,9 @@ export class FakeS3 {
       this.stored.add(key);
       res.end();
     } else if (this.stored.has(key)) {
-      res.end('data');
+      const content = this.contents.get(key) ?? Buffer.from('data');
+      if (this.answerObject) this.answerObject(res, content);
+      else res.end(content);
     } else {
       res.writeHead(404).end('<Error><Code>NoSuchKey</Code></Error>');
     }
