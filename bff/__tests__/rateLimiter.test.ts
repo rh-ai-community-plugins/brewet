@@ -75,7 +75,7 @@ describe('Rate Limiter', () => {
     const res = await request(bffPort, '/api/my-project/buckets');
     expect(res.statusCode).toBe(200);
     // express-rate-limit with standardHeaders:'draft-8' emits a combined RateLimit header
-    // e.g. '"100-in-1min"; r=99; t=60'
+    // e.g. '"6000-in-1min"; r=5999; t=60'
     expect(res.headers['ratelimit']).toBeDefined();
   });
 

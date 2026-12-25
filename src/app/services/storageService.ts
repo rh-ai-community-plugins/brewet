@@ -81,13 +81,14 @@ export function transformS3Response(raw: RawS3ListResponse): FileListResponse {
  * Transform a raw local file listing response into a FileListResponse.
  *
  * The storage backend returns FileEntry objects with `{ name, path, type, size?, modified? }`
- * where `type` is 'file' | 'directory' | 'symlink'. This maps `type` to `isDirectory`
- * and `modified` to `lastModified`.
+ * where `type` is 'file' | 'directory' | 'symlink'. This maps `type` to `isDirectory` and
+ * `isLink`, and `modified` to `lastModified`.
  */
 export function transformLocalResponse(raw: RawLocalListResponse): FileListResponse {
   const files: FileInfo[] = raw.files.map((entry) => ({
     name: entry.name,
     isDirectory: entry.type === 'directory',
+    isLink: entry.type === 'symlink' || undefined,
     size: entry.size,
     lastModified: entry.modified,
   }));
@@ -233,6 +234,7 @@ class StorageService {
     path: string,
     file: File,
     signal?: AbortSignal,
+    onWaiting?: (isWaiting: boolean) => void,
   ): Promise<Response> {
     const encodedPath = base64Encode(path);
     if (location.type === 's3') {
@@ -241,6 +243,7 @@ class StorageService {
         `/objects/upload/${encodeURIComponent(location.id)}/${encodedPath}`,
         file,
         signal,
+        onWaiting,
       );
     }
     return apiClient.uploadFile(
@@ -248,6 +251,7 @@ class StorageService {
       `/local/files/${encodeURIComponent(location.id)}/${encodedPath}`,
       file,
       signal,
+      onWaiting,
     );
   }
 

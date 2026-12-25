@@ -291,6 +291,28 @@ describe('storageService', () => {
     });
   });
 
+  describe('uploadFile', () => {
+    it.each([
+      ['s3', '/objects/upload/loc/YS50eHQ'],
+      ['pvc', '/local/files/loc/YS50eHQ'],
+    ] as const)('should pass everything on for %s', async (type, path) => {
+      const file = new File(['a'], 'a.txt');
+      const { signal } = new AbortController();
+      const onWaiting = jest.fn();
+
+      await storageService.uploadFile(
+        'test-ns',
+        { id: 'loc', name: 'loc', type, status: 'available' },
+        'a.txt',
+        file,
+        signal,
+        onWaiting,
+      );
+
+      expect(mockApiClient.uploadFile).toHaveBeenCalledWith('test-ns', path, file, signal, onWaiting);
+    });
+  });
+
   describe('downloadFile', () => {
     it('should return S3 download URL', async () => {
       mockApiClient.getDownloadUrl.mockReturnValue('/brewet/api/ns/objects/download/bucket/encoded');
@@ -526,6 +548,22 @@ describe('transformLocalResponse', () => {
       size: 4096,
       lastModified: '2024-06-01T12:00:00Z',
     });
+  });
+
+  it('should say which entries are links', () => {
+    const { files } = transformLocalResponse({
+      files: [
+        { name: 'link', path: 'link', type: 'symlink' },
+        { name: 'file', path: 'file', type: 'file' },
+        { name: 'folder', path: 'folder', type: 'directory' },
+      ],
+    });
+
+    expect(files.map((f) => [f.name, !!f.isLink, f.isDirectory])).toEqual([
+      ['link', true, false],
+      ['file', false, false],
+      ['folder', false, true],
+    ]);
   });
 
   it('should map type=file to isDirectory: false', () => {

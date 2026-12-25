@@ -63,10 +63,11 @@ This is the directory structure of the Brewet plugin.
 │   └── src/
 │       ├── server.ts                #   Express server entry
 │       ├── shutdown.ts              #   Graceful SIGTERM shutdown
+│       ├── requestTimeouts.ts       #   Lets long uploads through, ends stalled ones
 │       ├── routes/
 │       │   └── storageProxy.ts      #   Proxy: /api/:namespace/* → storage backend
 │       ├── middleware/
-│       │   └── rateLimiter.ts       #   Per-client-IP rate limiting
+│       │   └── rateLimiter.ts       #   Per-client-IP rate limiting, uploads apart
 │       └── utils/
 │           ├── k8sClient.ts         #   K8s API caller with typed errors
 │           ├── serviceDiscovery.ts  #   Namespace → storage backend URL resolution

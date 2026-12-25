@@ -125,7 +125,8 @@ export function createStorageProxyRouter(): Router {
 
     let decodedPath: string;
     try {
-      decodedPath = decodeURIComponent(remainingPath);
+      // Not the query: a search or a continuation token may hold ".."
+      decodedPath = decodeURIComponent(remainingPath.split('?', 1)[0]);
     } catch {
       res.status(400).json({ error: 'Invalid path.' });
       return;

@@ -14,12 +14,15 @@ import {
 
 interface BulkDeleteConfirmationModalProps {
   selectedFiles: Set<string>;
+  /** Whether one of the selected files is a symbolic link */
+  linkSelected: boolean;
   onConfirm: () => Promise<void>;
   onClose: () => void;
 }
 
 const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = ({
   selectedFiles,
+  linkSelected,
   onConfirm,
   onClose,
 }) => {
@@ -44,7 +47,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
   };
 
   const title = selectedFiles.size === 1
-    ? `Delete ${folderSelected ? 'Folder' : 'File'}`
+    ? `Delete ${folderSelected ? 'Folder' : linkSelected ? 'Link' : 'File'}`
     : 'Delete Selected Items';
 
   return (
@@ -67,6 +70,19 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
             {selectedFiles.size === 1
               ? 'All files and subfolders inside this folder will be permanently deleted.'
               : 'Selected folders and all their contents will be permanently deleted.'}
+          </Alert>
+        )}
+        {linkSelected && (
+          <Alert
+            variant="info"
+            title={selectedFiles.size === 1 ? 'This item is a link' : 'The selection contains links'}
+            isInline
+            isPlain
+            className="pf-v6-u-mb-md"
+          >
+            {selectedFiles.size === 1
+              ? 'Only the link will be deleted, not the file or folder it points to.'
+              : 'Of a link, only the link itself will be deleted, not the file or folder it points to.'}
           </Alert>
         )}
         {!nothingLeft && (
