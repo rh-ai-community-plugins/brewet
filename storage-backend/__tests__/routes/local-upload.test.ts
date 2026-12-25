@@ -217,8 +217,9 @@ describe('an upload that does not arrive completely', () => {
         return output;
       });
       const { socket } = start('cut.bin', randomBytes(100_000), { withheld });
+      await waitFor(() => fs.readdirSync(dir).length === 1);
+      // Lets the rest of the body arrive
       await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(fs.readdirSync(dir)).toHaveLength(1);
 
       socket.destroy();
       await new Promise((resolve) => setTimeout(resolve, 50));

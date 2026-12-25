@@ -16,8 +16,10 @@ const unxml = (text: string) =>
 
 export class FakeS3 {
   stored = new Set<string>();
-  /** Contents of the stored keys that hold something else than "data" */
-  contents = new Map<string, Buffer>();
+  /** Contents of the stored keys. Only these keys have a size in listings; the others hold "data". */
+  contents = new Map<string, string | Buffer>();
+  /** Every continuation token received */
+  tokens: string[] = [];
   /** Answers the reading of a stored object, in place of this server */
   answerObject?: (res: http.ServerResponse, content: Buffer) => void;
   /** Every request received, as "METHOD /bucket/key" */
@@ -39,6 +41,7 @@ export class FakeS3 {
   reset(keys: string[]): void {
     this.stored = new Set(keys);
     this.contents = new Map();
+    this.tokens = [];
     this.answerObject = undefined;
     this.received = [];
     this.locked = new Map();
@@ -70,12 +73,15 @@ export class FakeS3 {
     if (params.get('list-type') === '2') {
       const prefix = params.get('prefix') ?? '';
       const after = params.get('continuation-token') ?? '';
+      if (after) this.tokens.push(after);
+      const size = (k: string) =>
+        this.contents.has(k) ? `<Size>${Buffer.byteLength(this.contents.get(k) as string | Buffer)}</Size>` : '';
       const matches = [...this.stored].sort().filter((k) => k.startsWith(prefix) && k > after);
       const page = matches.slice(0, this.pageSize);
       const truncated = matches.length > page.length;
       res.end(
         `<ListBucketResult><IsTruncated>${truncated}</IsTruncated>` +
-          page.map((k) => `<Contents><Key>${xml(k)}</Key></Contents>`).join('') +
+          page.map((k) => `<Contents><Key>${xml(k)}</Key>${size(k)}</Contents>`).join('') +
           (truncated ? `<NextContinuationToken>${xml(page[page.length - 1])}</NextContinuationToken>` : '') +
           '</ListBucketResult>',
       );
@@ -94,14 +100,22 @@ export class FakeS3 {
       );
     } else if (req.method === 'DELETE') {
       this.stored.delete(key);
+      this.contents.delete(key);
       res.writeHead(204).end();
+    } else if (req.method === 'PUT' && req.headers['x-amz-copy-source']) {
+      const source = decodeURIComponent(req.headers['x-amz-copy-source'] as string);
+      const sourceKey = source.split('/').slice(1).join('/');
+      this.stored.add(key);
+      this.contents.set(key, this.contents.get(sourceKey) ?? `no object ${sourceKey}`);
+      res.end('<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>');
     } else if (req.method === 'PUT') {
       this.stored.add(key);
+      this.contents.set(key, body);
       res.end();
     } else if (this.stored.has(key)) {
-      const content = this.contents.get(key) ?? Buffer.from('data');
+      const content = Buffer.from(this.contents.get(key) ?? 'data');
       if (this.answerObject) this.answerObject(res, content);
-      else res.end(content);
+      else res.setHeader('Content-Length', content.length).end(content);
     } else {
       res.writeHead(404).end('<Error><Code>NoSuchKey</Code></Error>');
     }

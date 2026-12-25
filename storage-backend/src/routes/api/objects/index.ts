@@ -29,6 +29,7 @@ import {
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
 import { attachmentDisposition } from '../../../utils/sanitize';
+import { joinS3Key } from '../../../utils/s3Key';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
   createProgressTransform,
@@ -909,7 +910,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       const files: TransferFileJob[] = modelFiles.map((f) => ({
         sourcePath: f.rfilename,
-        destinationPath: path.posix.join(prefix, f.rfilename),
+        destinationPath:
+          body.destinationType === 's3'
+            ? joinS3Key(/^\.\/?$/.test(prefix) ? '' : prefix, f.rfilename) // "." is the root of the bucket
+            : path.posix.join(prefix, f.rfilename),
         size: 0,
         status: 'pending' as const,
         loaded: 0,
@@ -926,7 +930,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         onProgress: (loaded: number) => void,
         tempPath: string,
       ): Promise<string | undefined | void> => {
-        const url = `https://huggingface.co/${body.modelId}/resolve/main/${file.sourcePath}`;
+        const urlPath = file.sourcePath.split('/').map(encodeURIComponent).join('/');
+        const url = `https://huggingface.co/${body.modelId}/resolve/main/${urlPath}`;
         const download = async (): Promise<Readable> => {
           const { stream, contentLength } = await downloadFile(url, signal);
           file.size = contentLength;
@@ -968,7 +973,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         const place: StoragePath = {
           type: destination.type,
           locationId: destination.locationId,
-          path: path.posix.join(destination.basePath, file.destinationPath),
+          path:
+            destination.type === 's3'
+              ? file.destinationPath
+              : path.posix.join(destination.basePath, file.destinationPath),
         };
         const key = await destinationKey(place);
         // Not while a transfer is moving a file away from, or to, the same path

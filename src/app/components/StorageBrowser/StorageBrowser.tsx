@@ -61,6 +61,7 @@ const StorageBrowser: React.FC = () => {
   );
 
   const {
+    files,
     sortedFiles,
     filesLoading,
     filesError,
@@ -444,6 +445,7 @@ const StorageBrowser: React.FC = () => {
       {isBulkDeleteOpen && (
         <BulkDeleteConfirmationModal
           selectedFiles={selectedFiles}
+          linkSelected={files.some((file) => file.isLink && selectedFiles.has(selectionKey(file)))}
           onConfirm={handleBulkDelete}
           onClose={() => {
             setIsBulkDeleteOpen(false);
