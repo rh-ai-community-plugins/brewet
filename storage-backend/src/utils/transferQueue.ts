@@ -14,6 +14,8 @@ export interface TransferFileJob {
   loaded: number;
   uploadLoaded?: number;
   error?: string;
+  /** Stands for an empty folder: there is no source object, an empty marker is written instead */
+  isFolderMarker?: boolean;
 }
 
 export interface TransferProgress {
@@ -156,6 +158,9 @@ export class TransferQueue extends EventEmitter {
 
     const promises = job.files.map((file) =>
       this.limiter(async () => {
+        // Already failed before queueing (its size could not be read): never run it
+        if (file.status === 'failed') return;
+
         if (job.abortController.signal.aborted) {
           if (file.status === 'pending') {
             file.status = 'cancelled';

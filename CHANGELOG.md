@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Moving or copying a file whose size cannot be read no longer replaces it with an empty file. That file is now reported as failed, its source is kept, and the other files are still transferred ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
+- A file that changes while it is being transferred between S3 buckets no longer ends up empty or cut short at the destination: its new content is copied, or, above 5 GB, the file is reported as failed and its source is kept ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
+
 ## [0.1.2] - 2026-08-03
 
 ### Changed

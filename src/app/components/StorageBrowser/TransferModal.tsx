@@ -495,7 +495,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 <ListItem key={c.path}>
                   {c.path}{' '}
                   <Content component="small">
-                    (source: {formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
+                    (source: {c.sourceSize === null ? 'unknown size' : formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
                   </Content>
                 </ListItem>
               ))}
