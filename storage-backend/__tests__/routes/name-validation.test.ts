@@ -158,6 +158,14 @@ describe('S3 names that are relative path segments', () => {
     expect(s3.received).toEqual([]);
   });
 
+  it.each(['.', './', '..', '../'])('does not create a folder named "%s"', async (name) => {
+    const response = await request('POST', `/objects/folder/bucket/${encode(name)}`);
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toBe('RelativeObjectName');
+    expect(s3.received).toEqual([]);
+  });
+
   it.each(['../', './', 'a/..', 'a/.', '..a', '...'])('still accepts the longer name "%s"', async (name) => {
     s3.reset([name, 'keep']);
 
@@ -195,10 +203,38 @@ describe('deleting a storage location', () => {
     await fs.mkdir(path.join(root, 'outer/inner'), { recursive: true });
     updateLocalStoragePaths([root, path.join(root, 'outer/inner')]);
 
-    expect((await remove('outer')).statusCode).toBe(400);
-    expect((await remove('outer/inner')).statusCode).toBe(400);
+    const outer = await remove('outer');
+    expect(outer.statusCode).toBe(400);
+    expect(outer.json().message).toBe('This folder contains a storage location and cannot be deleted.');
+    const inner = await remove('outer/inner');
+    expect(inner.statusCode).toBe(400);
+    expect(inner.json().message).toBe('A storage location cannot be deleted.');
     expect((await remove('.', 'local-1')).statusCode).toBe(400);
     expect(await tree()).toEqual([...TREE, 'outer', 'outer/inner']);
+  });
+
+  it('is refused if another location is configured through a symlink to it', async () => {
+    const alias = path.join(sandbox, 'alias');
+    await fs.symlink(path.join(root, 'dir'), alias);
+    updateLocalStoragePaths([root, alias]);
+
+    expect((await remove('dir')).statusCode).toBe(400);
+    expect(await tree()).toEqual(TREE);
+  });
+
+  it('does not prevent deleting a directory whose name another location starts with', async () => {
+    await fs.mkdir(path.join(root, 'dir-2'));
+    updateLocalStoragePaths([root, path.join(root, 'dir-2')]);
+
+    expect((await remove('dir')).statusCode).toBe(200);
+    expect(await tree()).toEqual(['dir-2']);
+  });
+
+  it('does not show where the location is if the name does not exist', async () => {
+    const response = await remove('missing');
+
+    expect(response.statusCode).toBe(404);
+    expect(response.json().message).toBe('File not found');
   });
 
   it.each(['dir', 'dir/', './dir'])('still deletes the directory "%s"', async (name) => {

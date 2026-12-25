@@ -6,3 +6,9 @@ import type { FileInfo } from '~/app/types/storage';
  */
 export const selectionKey = (file: FileInfo): string =>
   file.isDirectory ? `${file.name}/` : file.name;
+
+/** The file or folder that a selection key stands for, also when it is not in the loaded list */
+export const fromSelectionKey = (key: string): FileInfo => ({
+  name: key.replace(/\/$/, ''),
+  isDirectory: key.endsWith('/'),
+});

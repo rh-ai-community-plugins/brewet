@@ -614,6 +614,11 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       let key = base64Decode(encodedKey);
       if (!key.endsWith('/')) key += '/';
+      if (key === './' || key === '../') {
+        return reply
+          .code(400)
+          .send({ error: 'RelativeObjectName', message: 'Folder names "." and ".." are not valid.' });
+      }
 
       try {
         const upload = new Upload({

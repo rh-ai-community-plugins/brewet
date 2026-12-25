@@ -28,6 +28,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
   const [confirmText, setConfirmText] = useState('');
 
   // A folder is selected as "name/"
+  const nothingLeft = selectedFiles.size === 0;
   const folderSelected = [...selectedFiles].some((key) => key.endsWith('/'));
   const confirmTarget = selectedFiles.size === 1 ? [...selectedFiles][0].replace(/\/$/, '') : 'confirm';
 
@@ -68,23 +69,27 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
               : 'Selected folders and all their contents will be permanently deleted.'}
           </Alert>
         )}
-        <Content className="pf-v6-u-mb-md">
-          {selectedFiles.size === 1 ? (
-            <>Are you sure you want to delete <strong>{confirmTarget}</strong>? This action cannot be undone.</>
-          ) : (
-            <>Are you sure you want to delete <strong>{selectedFiles.size}</strong> selected items? This action cannot be undone.</>
-          )}
-        </Content>
-        <Form onSubmit={(e) => { e.preventDefault(); if (confirmText === confirmTarget) handleDelete(); }}>
-          <FormGroup label={`Type "${confirmTarget}" to confirm`} isRequired fieldId="bulk-delete-confirm">
-            <TextInput
-              id="bulk-delete-confirm"
-              value={confirmText}
-              onChange={(_event, value) => setConfirmText(value)}
-              isRequired
-            />
-          </FormGroup>
-        </Form>
+        {!nothingLeft && (
+          <>
+            <Content className="pf-v6-u-mb-md">
+              {selectedFiles.size === 1 ? (
+                <>Are you sure you want to delete <strong>{confirmTarget}</strong>? This action cannot be undone.</>
+              ) : (
+                <>Are you sure you want to delete <strong>{selectedFiles.size}</strong> selected items? This action cannot be undone.</>
+              )}
+            </Content>
+            <Form onSubmit={(e) => { e.preventDefault(); if (confirmText === confirmTarget) handleDelete(); }}>
+              <FormGroup label={`Type "${confirmTarget}" to confirm`} isRequired fieldId="bulk-delete-confirm">
+                <TextInput
+                  id="bulk-delete-confirm"
+                  value={confirmText}
+                  onChange={(_event, value) => setConfirmText(value)}
+                  isRequired
+                />
+              </FormGroup>
+            </Form>
+          </>
+        )}
         {deleteError && (
           <Alert variant="danger" title="Some deletions failed" isInline className="pf-v6-u-mt-md">
             {deleteError}
@@ -96,7 +101,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
           variant="danger"
           onClick={handleDelete}
           isLoading={isDeleting}
-          isDisabled={isDeleting || confirmText !== confirmTarget}
+          isDisabled={nothingLeft || isDeleting || confirmText !== confirmTarget}
         >
           Delete {selectedFiles.size} Item{selectedFiles.size !== 1 ? 's' : ''}
         </Button>

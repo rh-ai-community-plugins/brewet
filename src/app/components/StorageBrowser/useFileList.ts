@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { storageService } from '~/app/services/storageService';
 import { transferEmitter } from '~/app/utils/emitter';
 import { buildTransferPath } from '~/app/utils/transferUtils';
+import { selectionKey } from './selectionKey';
 import type { StorageLocation, FileInfo, FileListResponse } from '~/app/types/storage';
 
 interface UseFileListOptions {
@@ -142,6 +143,13 @@ export function useFileList({
           setFiles((prev) => [...prev, ...response.files]);
         } else {
           setFiles(response.files);
+          // Only a complete list tells what no longer exists: the rest may be on another page
+          const isComplete =
+            !options.search && !response.isTruncated && response.files.length >= (response.totalCount ?? 0);
+          if (isComplete) {
+            const existing = new Set(response.files.map(selectionKey));
+            setSelectedFiles((prev) => new Set([...prev].filter((key) => existing.has(key))));
+          }
         }
 
         setContinuationToken(response.continuationToken);
