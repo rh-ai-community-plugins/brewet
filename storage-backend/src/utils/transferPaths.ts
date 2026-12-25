@@ -64,19 +64,36 @@ export interface StoragePath {
 /**
  * Local files are identified by the folder (device and inode) and their name, because one volume can
  * be reached through several locations. A symbolic link has the key of the file it points to, which is
- * the one that is read and written. The folder must exist.
+ * the one that is read and written, also if that file does not exist yet. The folder must exist.
  */
-export const pathKey = (file: StoragePath): Promise<string> => keyOf(file, validatePath);
+export const pathKey = (file: StoragePath): Promise<string> => keyOf(file, validatePath, true);
 
 /** The key of the name itself, for removing it: differs from pathKey only for a symbolic link. */
 export const entryKey = (file: StoragePath): Promise<string> => keyOf(file, validateEntryPath);
 
-async function keyOf(file: StoragePath, resolve: typeof validateEntryPath): Promise<string> {
+async function keyOf(
+  file: StoragePath,
+  resolve: typeof validateEntryPath,
+  followMissing = false,
+): Promise<string> {
   if (file.type === 's3') return `s3:${file.locationId}/${file.path}`;
 
-  const absolutePath = await resolve(file.locationId, file.path);
-  const folder = await fs.stat(path.dirname(absolutePath), { bigint: true });
-  return `local:${folder.dev}:${folder.ino}/${path.basename(absolutePath)}`;
+  const nameKey = async (name: string) => {
+    const folder = await fs.stat(path.dirname(name), { bigint: true });
+    return `local:${folder.dev}:${folder.ino}/${path.basename(name)}`;
+  };
+
+  let name = await resolve(file.locationId, file.path);
+  let key = await nameKey(name);
+  // What is still a link here leads to a missing file, or in a circle
+  for (let links = 0; followMissing && links < 40; links++) {
+    const target = await fs.readlink(name).catch(() => undefined);
+    if (target === undefined) break;
+    // Not normalized: ".." after a linked folder is relative to where that folder really is
+    name = path.isAbsolute(target) ? target : `${path.dirname(name)}/${target}`;
+    key = await nameKey(name).catch(() => key);
+  }
+  return key;
 }
 
 /** The key of a file that is about to be written; creates its folder. */

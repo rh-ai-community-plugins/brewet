@@ -31,7 +31,7 @@ import {
   validateAndDecodePrefix,
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
-import { sanitizeFilename } from '../../../utils/sanitize';
+import { attachmentDisposition } from '../../../utils/sanitize';
 import { joinS3Key } from '../../../utils/s3Key';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
@@ -39,10 +39,11 @@ import {
   discardBody,
   multipartSettings,
   receiveFile,
+  sendStream,
   uploadWithCleanup,
 } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
-import { destinationKey, noteWrite, withPaths } from '../../../utils/transferPaths';
+import { destinationKey, entryKey, noteWrite, StoragePath, withPaths } from '../../../utils/transferPaths';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
@@ -420,9 +421,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     try {
       const item = await s3Client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
-      const s3Stream = item.Body as Readable;
-      reply.raw.on('close', () => { s3Stream.destroy(); });
-      return reply.send(s3Stream);
+      return sendStream(reply, item.Body as Readable);
     } catch (err) {
       return handleS3Error(err, reply);
     }
@@ -441,21 +440,16 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
 
       const key = base64Decode(encodedKey);
-      const fileName = sanitizeFilename(key.split('/').pop() || 'download');
+      const fileName = key.split('/').pop() || 'download';
 
       try {
         const item = await s3Client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
-        const s3Stream = item.Body as Readable;
 
-        reply.header('Content-Disposition', `attachment; filename="${fileName}"`);
+        reply.header('Content-Disposition', attachmentDisposition(fileName));
         reply.header('Access-Control-Expose-Headers', 'Content-Disposition');
         reply.header('Content-Type', 'application/octet-stream');
 
-        reply.raw.on('close', () => {
-          s3Stream.destroy();
-        });
-
-        return reply.send(s3Stream);
+        return sendStream(reply, item.Body as Readable);
       } catch (err) {
         return handleS3Error(err, reply);
       }
@@ -950,17 +944,20 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       // Not while a transfer is moving a file away from, or to, the same path
       const lockedExecutor: typeof executor = async (file, signal, onProgress) => {
-        const key = await destinationKey({
+        const place: StoragePath = {
           type: destination.type,
           locationId: destination.locationId,
           path:
             destination.type === 's3'
               ? file.destinationPath
               : path.posix.join(destination.basePath, file.destinationPath),
-        });
+        };
+        const key = await destinationKey(place);
+        // Also under the name itself: if that is a link, a file may take its place later
+        const written = [key, await entryKey(place)];
         await withPaths([key], async () => {
           if (signal.aborted) throw new Error('Cancelled');
-          noteWrite(key, file);
+          written.forEach((name) => noteWrite(name, file));
           await executor(file, signal, onProgress);
         });
       };

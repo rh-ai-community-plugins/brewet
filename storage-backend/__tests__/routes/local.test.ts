@@ -9,8 +9,6 @@ jest.mock('../../src/utils/localStorage', () => ({
   createDirectory: jest.fn(),
   deleteFileOrDirectory: jest.fn(),
   getFileMetadata: jest.fn(),
-  streamFile: jest.fn(),
-  checkFileSize: jest.fn(),
   SecurityError: jest.requireActual('../../src/utils/localStorage').SecurityError,
   NotFoundError: jest.requireActual('../../src/utils/localStorage').NotFoundError,
   PermissionError: jest.requireActual('../../src/utils/localStorage').PermissionError,

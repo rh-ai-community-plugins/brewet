@@ -1,7 +1,12 @@
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
+import type { FileHandle } from 'fs/promises';
 import path from 'path';
+import { Readable } from 'stream';
 import { getLocalStoragePaths, getMaxFileSizeBytes } from './config';
+
+const READ_CHUNK_BYTES = 64 * 1024;
+const NOT_REGULAR = 'This is not a regular file.';
 
 export interface FileEntry {
   name: string;
@@ -106,6 +111,14 @@ export class ProtectedPathError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ProtectedPathError';
+  }
+}
+
+/** A folder where a file is needed, or the other way round */
+export class WrongTypeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WrongTypeError';
   }
 }
 
@@ -225,6 +238,7 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
     if (error.code === 'EACCES') {
       throw new PermissionError(`Permission denied: ${relativePath}`);
     }
+    if (error.code === 'ENOTDIR') throw new NotFoundError('File not found'); // "file.txt/name"
     throw new StorageError(`Failed to resolve path: ${error.message}`);
   }
 
@@ -370,8 +384,11 @@ export async function listDirectory(
     if (error.code === 'EACCES') {
       throw new PermissionError('Permission denied');
     }
+    if (error.code === 'ENOENT') {
+      throw new NotFoundError('Folder not found');
+    }
     if (error.code === 'ENOTDIR') {
-      throw new StorageError('Not a directory');
+      throw new WrongTypeError('This is a file, not a folder.');
     }
     throw new StorageError(`Failed to list directory: ${error.message}`);
   }
@@ -408,10 +425,17 @@ async function refuseStorageLocation(absolutePath: string): Promise<void> {
   }
 }
 
-/** Counts a directory and everything in it, without following symbolic links, which can form a loop */
+/**
+ * Counts a directory and everything in it, without following symbolic links, which can form a loop.
+ * A folder whose name is not valid UTF-8 cannot be opened by it, and counts as one.
+ */
 async function countEntries(directory: string): Promise<number> {
   let count = 1;
-  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+  const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  for (const entry of entries) {
     count += entry.isDirectory() ? await countEntries(path.join(directory, entry.name)) : 1;
   }
   return count;
@@ -433,7 +457,7 @@ export async function deleteFileOrDirectory(absolutePath: string): Promise<numbe
       return 1;
     }
   } catch (error: any) {
-    if (error.code === 'ENOENT') {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
       throw new NotFoundError('File not found');
     }
     if (error.code === 'EACCES') {
@@ -472,37 +496,76 @@ export async function getFileMetadata(absolutePath: string, basePath?: string): 
   }
 }
 
-export async function streamFile(absolutePath: string): Promise<NodeJS.ReadableStream> {
-  try {
-    await fs.access(absolutePath, fs.constants.R_OK);
-    const { createReadStream } = await import('fs');
-    return createReadStream(absolutePath, { highWaterMark: 64 * 1024 });
-  } catch (error: any) {
-    if (error.code === 'ENOENT') {
-      throw new NotFoundError('File not found');
-    }
-    if (error.code === 'EACCES') {
-      throw new PermissionError('Permission denied');
-    }
-    throw new StorageError(`Failed to stream file: ${error.message}`);
-  }
+/** A stream of the first `size` bytes of an open file, which it closes when it ends or is destroyed */
+function readExactly(handle: FileHandle, size: number): Readable {
+  let sent = 0;
+  return new Readable({
+    highWaterMark: READ_CHUNK_BYTES,
+    read() {
+      if (sent === size) {
+        this.push(null);
+        return;
+      }
+      const length = Math.min(READ_CHUNK_BYTES, size - sent);
+      handle.read(Buffer.allocUnsafe(length), 0, length, sent).then(
+        ({ bytesRead, buffer }) => {
+          if (bytesRead === 0) {
+            this.destroy(new StorageError('The file became shorter while it was read'));
+            return;
+          }
+          sent += bytesRead;
+          this.push(buffer.subarray(0, bytesRead));
+        },
+        (error) => this.destroy(new StorageError(`The file could not be read (${error.code})`)),
+      );
+    },
+    destroy(error, callback) {
+      handle.close().then(
+        () => callback(error),
+        (closeError) => callback(error ?? closeError),
+      );
+    },
+  });
 }
 
-export async function checkFileSize(absolutePath: string): Promise<void> {
+/**
+ * Open a file to send it with a Content-Length.
+ *
+ * The stream delivers exactly `size` bytes, the size at the time of opening, or fails: what is
+ * added to the file meanwhile is left out, and a file that became shorter is an error.
+ *
+ * @param absolutePath - Path returned by `validatePath`
+ */
+export async function openFile(absolutePath: string): Promise<{ stream: Readable; size: number }> {
+  let handle: FileHandle | undefined;
   try {
-    const stats = await fs.stat(absolutePath);
-    const maxSize = getMaxFileSizeBytes();
-
-    if (stats.size > maxSize) {
-      const sizeGB = (stats.size / (1024 * 1024 * 1024)).toFixed(2);
-      const limitGB = (maxSize / (1024 * 1024 * 1024)).toFixed(2);
-      throw new StorageError(`File size ${sizeGB}GB exceeds limit of ${limitGB}GB`);
+    // Without O_NONBLOCK, opening a named pipe waits for a writer
+    handle = await fs.open(absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (stats.isDirectory()) {
+      throw new WrongTypeError('This is a folder, not a file.');
     }
+    if (!stats.isFile()) {
+      throw new WrongTypeError(NOT_REGULAR);
+    }
+    const maxSize = getMaxFileSizeBytes();
+    if (stats.size > maxSize) {
+      const inGB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)}GB`;
+      throw new StorageError(`File too large: ${inGB(stats.size)} exceeds limit of ${inGB(maxSize)}`);
+    }
+    return { stream: readExactly(handle, stats.size), size: stats.size };
   } catch (error: any) {
-    if (error instanceof StorageError) throw error;
+    await handle?.close();
     if (error.code === 'ENOENT') {
       throw new NotFoundError('File not found');
     }
-    throw new StorageError(`Failed to check file size: ${error.message}`);
+    if (error.code === 'EACCES' || error.code === 'EPERM') {
+      throw new PermissionError('Permission denied');
+    }
+    if (error.code === 'ENXIO') {
+      // A socket
+      throw new WrongTypeError(NOT_REGULAR);
+    }
+    throw error;
   }
 }

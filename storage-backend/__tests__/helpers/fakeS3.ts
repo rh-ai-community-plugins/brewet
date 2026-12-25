@@ -16,10 +16,12 @@ const unxml = (text: string) =>
 
 export class FakeS3 {
   stored = new Set<string>();
-  /** What was written to a key. Only these keys have a size in listings; the others hold "data". */
-  contents = new Map<string, string>();
+  /** Contents of the stored keys. Only these keys have a size in listings; the others hold "data". */
+  contents = new Map<string, string | Buffer>();
   /** Every continuation token received */
   tokens: string[] = [];
+  /** Answers the reading of a stored object, in place of this server */
+  answerObject?: (res: http.ServerResponse, content: Buffer) => void;
   /** Every request received, as "METHOD /bucket/key" */
   received: string[] = [];
   /** Keys that a bulk delete refuses, with the error code it answers */
@@ -40,6 +42,7 @@ export class FakeS3 {
     this.stored = new Set(keys);
     this.contents = new Map();
     this.tokens = [];
+    this.answerObject = undefined;
     this.received = [];
     this.locked = new Map();
     this.pageSize = 1000;
@@ -72,7 +75,7 @@ export class FakeS3 {
       const after = params.get('continuation-token') ?? '';
       if (after) this.tokens.push(after);
       const size = (k: string) =>
-        this.contents.has(k) ? `<Size>${Buffer.byteLength(this.contents.get(k) as string)}</Size>` : '';
+        this.contents.has(k) ? `<Size>${Buffer.byteLength(this.contents.get(k) as string | Buffer)}</Size>` : '';
       const matches = [...this.stored].sort().filter((k) => k.startsWith(prefix) && k > after);
       const page = matches.slice(0, this.pageSize);
       const truncated = matches.length > page.length;
@@ -111,8 +114,8 @@ export class FakeS3 {
       res.end();
     } else if (this.stored.has(key)) {
       const content = Buffer.from(this.contents.get(key) ?? 'data');
-      res.setHeader('Content-Length', content.length);
-      res.end(content);
+      if (this.answerObject) this.answerObject(res, content);
+      else res.setHeader('Content-Length', content.length).end(content);
     } else {
       res.writeHead(404).end('<Error><Code>NoSuchKey</Code></Error>');
     }

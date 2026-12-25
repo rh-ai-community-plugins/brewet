@@ -34,6 +34,7 @@ interface Answer {
   status: number;
   body: string;
   json: any;
+  headers: http.IncomingHttpHeaders;
 }
 
 /** Sends the URL exactly as given, over a real connection */
@@ -52,7 +53,7 @@ const request = (method: string, url: string, body?: { type: string; content: st
           } catch {
             // Not every answer is JSON
           }
-          resolve({ status: res.statusCode as number, body: text, json });
+          resolve({ status: res.statusCode as number, body: text, json, headers: res.headers });
         });
       },
     );
@@ -173,6 +174,7 @@ describe('PVC names are taken literally', () => {
     expect((await pvc.upload(name, 'mine')).status).toBe(200);
     expect((await pvc.view(name)).body).toBe('mine');
     expect((await pvc.view(twin)).body).toBe('twin');
+    expect((await pvc.download(name)).body).toBe('mine');
     expect((await pvc.list('')).json.files.map((f: any) => f.name)).toContain(name);
 
     expect((await pvc.remove(name)).json).toEqual({ deleted: true, itemCount: 1 });
@@ -710,6 +712,115 @@ describe('links at the destination of a transfer', () => {
     expect(await read(root, 'target.txt')).toBe('content');
   });
 
+  describe.each([
+    ['moved away', () => transfer({
+      source: 'local:local-0', destination: 'local:local-1', items: [file('link')], deleteSource: true,
+    })],
+    ['deleted in the UI', () => pvc.remove('link')],
+    ['removed by another program', () => fs.unlink(path.join(root, 'link'))],
+  ])('that are %s', (_label, removeLink) => {
+    it.each(['s3:bucket/later', 'local:local-1/later'])(
+      'give their name to a file moved from %s, which an older cleanup leaves alone',
+      async (source) => {
+        const job = await start({ source: 's3:bucket', items: [file('link'), file('missing')] });
+        await removeLink();
+        await write('later/link', 'the only copy', other);
+        s3.stored.add('later/link');
+        s3.contents.set('later/link', 'the only copy');
+        expect((await start({ source, items: [file('link')], deleteSource: true })).status).toBe('completed');
+
+        await request('POST', `/transfer/${job.jobId}/cleanup`);
+
+        expect(await read(root, 'link')).toBe('the only copy');
+      },
+    );
+  });
+
+  describe.each(['s3:bucket/in', 'local:local-1/in'])('to a missing file, in a move from %s', (source) => {
+    // Every name leads to "missing.txt", through one link, two, or a linked folder
+    const NAMES = ['missing.txt', 'a.txt', 'b.txt', 'c.txt', 'd.txt'];
+    beforeEach(async () => {
+      await write('real/deep/keep', 'keep');
+      await link('real/deep', 'folder');
+      await link('missing.txt', 'a.txt');
+      await link('a.txt', 'b.txt');
+      await link('folder/../../missing.txt', 'c.txt');
+      await link(path.join(root, 'missing.txt'), 'd.txt');
+      for (const name of NAMES) {
+        await write(`in/${name}`, `for ${name}`, other);
+        s3.stored.add(`in/${name}`);
+        s3.contents.set(`in/${name}`, `for ${name}`);
+      }
+    });
+    const kept = async () => {
+      const inFolder = async (dir: string) =>
+        Promise.all((await names(dir)).map((name) => read(dir, name).catch(() => '')));
+      const sources = source.startsWith('s3') ? [...s3.contents.values()] : await inFolder(path.join(other, 'in'));
+      return [...sources, ...(await inFolder(root))];
+    };
+
+    it.each([
+      ['overwrite', NAMES],
+      ['overwrite', [...NAMES].reverse()],
+      ['rename', NAMES],
+      ['skip', NAMES],
+    ])('no content is lost (%s, %j)', async (conflictResolution, items) => {
+      await start({ source, items: items.map(file), deleteSource: true, conflictResolution });
+      expect(await kept()).toEqual(expect.arrayContaining(NAMES.map((name) => `for ${name}`)));
+    });
+
+    it.each(NAMES.slice(1))('no content is lost when %s and the missing file are moved', async (name) => {
+      await start({ source, items: [file(name), file('missing.txt')], deleteSource: true });
+      expect(await kept()).toEqual(expect.arrayContaining([`for ${name}`, 'for missing.txt']));
+    });
+  });
+
+  it.each([
+    ['the same', 'target.txt'],
+    ['another', 'elsewhere.txt'],
+  ])('to %s deleted file do not let an older cleanup remove a moved file', async (_label, target) => {
+    const job = await start({ source: 's3:bucket', items: [file('link'), file('missing')] });
+    await pvc.remove('target.txt');
+    await pvc.remove('link');
+    await link(target, 'link');
+    await write('link', 'the only copy', other);
+    await start({ source: 'local:local-1', items: [file('link')], deleteSource: true });
+
+    await request('POST', `/transfer/${job.jobId}/cleanup`);
+
+    const places = [path.join(root, 'link'), path.join(root, target), path.join(other, 'link')];
+    expect(await Promise.all(places.map((name) => read(name).catch(() => '')))).toContain('the only copy');
+  });
+
+  it('to a missing folder do not stop a move from a PVC, which replaces them', async () => {
+    await link('no folder/x', 'nowhere');
+    await write('nowhere', 'content of the file', other);
+
+    const job = await start({ source: 'local:local-1', items: [file('nowhere')], deleteSource: true });
+
+    expect(job.status).toBe('completed');
+    expect(await read(root, 'nowhere')).toBe('content of the file');
+  });
+
+  it('to a missing folder make a move from S3 fail, and the source stays', async () => {
+    await link('no folder/x', 'nowhere');
+    s3.stored.add('nowhere');
+
+    const job = await start({ source: 's3:bucket', items: [file('nowhere')], deleteSource: true });
+
+    expect(job.status).toBe('failed');
+    expect(job.error).not.toContain(root);
+    expect(s3.stored).toContain('nowhere');
+  });
+
+  it('that lead in a circle fail, and the source stays', async () => {
+    await link('circle', 'circle');
+    s3.stored.add('circle');
+    const job = await start({ source: 's3:bucket', items: [file('circle')], deleteSource: true });
+    expect(job.status).toBe('failed');
+    expect(s3.stored).toContain('circle');
+  });
+
   it.each(['target.txt', 'missing'])('are not replaced by an upload (link to %s)', async (target) => {
     await link(target, 'taken.txt');
     expect((await pvc.upload('taken.txt', 'changed')).status).toBe(409);
@@ -739,6 +850,46 @@ it('says that a missing file was not found, without its place on the server', as
     expect(answer.status).toBe(404);
     expect(answer.json.message).toBe('File not found');
   }
+});
+
+it.each(['target.txt/x', 'target.txt/x/y'])('answers that %s is not found when target.txt is a file', async (name) => {
+  await write('target.txt', 'content');
+  for (const answer of [await pvc.view(name), await pvc.download(name), await pvc.list(name), await pvc.remove(name)]) {
+    expect(answer.status).toBe(404);
+    expect(answer.body).not.toContain(root);
+  }
+  expect(await read(root, 'target.txt')).toBe('content');
+});
+
+it.each([
+  ['link \u00e9%41.txt', 'target.txt'],
+  ['a%41.txt', undefined],
+])('downloads %j under its own name', async (name, target) => {
+  await write(target ?? name, 'content');
+  if (target) await link(target, name);
+  const answer = await pvc.download(name);
+  expect(answer.body).toBe('content');
+  expect(answer.headers['content-disposition']).toContain(`filename*=UTF-8''${encodeURIComponent(name)}`);
+});
+
+it('deletes a folder that holds names which are not valid UTF-8', async () => {
+  const invalid = (prefix: string) => Buffer.concat([Buffer.from(path.join(root, prefix)), Buffer.from([0xff])]);
+  await write('folder/ok.txt', 'ok');
+  await write('beside.txt', 'keep');
+  await fs.mkdir(invalid('folder/sub'));
+  await fs.writeFile(Buffer.concat([invalid('folder/sub'), Buffer.from('/file')]), 'content');
+  await fs.writeFile(invalid('folder/file'), 'content');
+
+  expect((await pvc.remove('folder')).status).toBe(200);
+  expect(await names()).toEqual(['beside.txt']);
+});
+
+it('says so when a folder could not be deleted completely', async () => {
+  await write('folder/ok.txt', 'ok');
+  const rm = jest.spyOn(fs, 'rm').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EBUSY' }));
+  expect((await pvc.remove('folder')).status).toBe(500);
+  rm.mockRestore();
+  expect(await names(path.join(root, 'folder'))).toEqual(['ok.txt']);
 });
 
 describe('S3 names that contain ".."', () => {
@@ -904,6 +1055,30 @@ describe('a HuggingFace import', () => {
     expect(await run({ destinationType: 'local', localLocationId: 'local-0' })).toBe('completed');
     expect(await read(root, 'target.txt')).toBe('space');
     expect((await fs.lstat(path.join(root, 'a b.txt'))).isSymbolicLink()).toBe(true);
+  });
+
+  it('is not cleaned up where a moved file took the place of a link', async () => {
+    await write('target.txt', 'old');
+    await fs.mkdir(path.join(root, 'o/m'), { recursive: true });
+    await link('../../target.txt', 'o/m/a b.txt');
+    MODEL.missing = ''; // Is answered with 404
+    const { json } = await transferRequest('/objects/huggingface-import', {
+      modelId: 'o/m', destinationType: 'local', localLocationId: 'local-0',
+    });
+    delete MODEL.missing;
+    while (!['completed', 'failed'].includes((await request('GET', `/transfer/${json.jobId}`)).json.status)) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(await read(root, 'target.txt')).toBe('space');
+    await pvc.remove('o/m/a b.txt');
+    await write('a b.txt', 'the only copy', other);
+    await transfer({
+      source: 'local:local-1', destination: 'local:local-0/o/m', items: [file('a b.txt')], deleteSource: true,
+    });
+
+    expect((await request('POST', `/transfer/${json.jobId}/cleanup`)).status).toBe(200);
+
+    expect(await read(root, 'o/m/a b.txt')).toBe('the only copy');
   });
 
   it.each(['.', './'])('puts the files at the root of the bucket (prefix %s)', async (prefix) => {

@@ -829,9 +829,12 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           );
         }
 
+        // Also under the name itself: if that is a link, a file may take its place later
+        const written = [target, await entryKey(destinationOf(destination, file))];
+
         // Not all transfers below notice that the job was cancelled before they start
         if (signal.aborted) throw new Error('Cancelled');
-        noteWrite(target, file);
+        written.forEach((key) => noteWrite(key, file));
 
         if (sourceType === 's3' && destType === 's3') {
           await transferS3ToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
@@ -845,7 +848,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
         if (body.deleteSource) {
           movedTo.add(target);
-          await removeSource(file, signal, target);
+          await removeSource(file, signal, written);
           noteRemoved(removedKey);
         }
       } catch (err: unknown) {
@@ -859,14 +862,14 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
     };
 
-    const removeSource = async (file: TransferFileJob, signal: AbortSignal, target: string): Promise<void> => {
+    const removeSource = async (file: TransferFileJob, signal: AbortSignal, written: string[]): Promise<void> => {
       // The content was copied through a link; only the link itself is removed
       const absPath = sourceType === 'local' ? await validateEntryPath(sourceLocationId, file.sourcePath) : '';
 
       // Nothing may be awaited between this check and the delete: a cancelled job must not start to
       // remove another source, since its cleanup may already have run
       if (signal.aborted) throw new Error('Cancelled');
-      noteMove(target, file);
+      written.forEach((key) => noteMove(key, file));
 
       try {
         await (sourceType === 's3' ? deleteS3Source(sourceLocationId, file.sourcePath) : fs.unlink(absPath));
