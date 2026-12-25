@@ -3,8 +3,12 @@ import { useLocation } from 'react-router-dom';
 import { useProjects, Project } from '~/app/hooks/useProjects';
 import { useFavoriteProjects } from '~/app/hooks/useFavoriteProjects';
 import { storageService } from '~/app/services/storageService';
+import type { Container, Deployment, EnvFromSource, EnvVar, Volume, VolumeMount } from '~/app/types/k8s';
+import { applySettings } from '~/app/utils/applySettings';
+import { findStorageContainer, isRolledOut } from '~/app/utils/deploymentUpdate';
 
-export type ContainerStatus = 'none' | 'stopped' | 'running' | 'starting' | 'error';
+/** 'loading' until the Deployment of the selected project was looked for the first time */
+export type ContainerStatus = 'loading' | 'none' | 'stopped' | 'running' | 'starting' | 'error';
 
 export interface ContainerInfo {
   name: string;
@@ -12,10 +16,12 @@ export interface ContainerInfo {
   replicas: number;
   readyReplicas: number;
   creationTimestamp?: string;
-  env?: Array<{ name: string; value: string }>;
-  envFrom?: Array<{ secretRef: { name: string } }>;
-  volumes?: Array<{ name: string; persistentVolumeClaim?: { claimName: string } }>;
-  volumeMounts?: Array<{ name: string; mountPath: string }>;
+  env?: EnvVar[];
+  envFrom?: EnvFromSource[];
+  volumes?: Volume[];
+  volumeMounts?: VolumeMount[];
+  /** The whole object, as it was read */
+  deployment?: Deployment;
 }
 
 export interface BrewetContextValue {
@@ -34,7 +40,12 @@ export interface BrewetContextValue {
 }
 
 const STORAGE_KEY = 'brewet.selected-project';
-const MAX_START_POLLS = 60; // 60 × 5 s = 5 minutes
+const START_POLL_MS = 5000;
+const ERROR_POLL_MS = 30_000;
+/** 11 minutes: Kubernetes itself reports a start that does not end after 10 */
+const MAX_START_POLLS = 132;
+/** Reads that may fail in a row while Brewet starts */
+const MAX_FAILED_READS = 2;
 
 type K8sCondition = { type: string; status: string; reason?: string };
 
@@ -88,11 +99,19 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => window.removeEventListener('focus', onFocus);
   }, [refreshAndValidate]);
 
-  const [containerStatus, setContainerStatus] = useState<ContainerStatus>('none');
-  const [containerInfo, setContainerInfo] = useState<ContainerInfo | null>(null);
+  const [readStatus, setContainerStatus] = useState<ContainerStatus>('none');
+  const [readInfo, setContainerInfo] = useState<ContainerInfo | null>(null);
+  // The project that the two belong to. They must not be taken for those of another one.
+  const [readProject, setReadProject] = useState<string | null>(null);
+  const containerStatus = readProject === selectedProject ? readStatus : 'loading';
+  const containerInfo = readProject === selectedProject ? readInfo : null;
   const [isActioning, setIsActioning] = useState(false);
+  const isStartingRef = useRef(false);
+  isStartingRef.current = containerStatus === 'starting';
   const abortControllerRef = useRef<AbortController | null>(null);
-  const pollCountRef = useRef(0);
+  // Of the version of the Deployment that is starting
+  const startRef = useRef({ version: '', polls: 0 });
+  const failedReadsRef = useRef(0);
 
   const setSelectedProject = useCallback((project: string | null) => {
     setSelectedProjectState(project);
@@ -108,9 +127,13 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const refreshContainerStatus = useCallback(() => {
+    // Called late, by an action that began in a project that is no longer selected
+    if (selectedProjectRef.current !== selectedProject) return;
+
     abortControllerRef.current?.abort();
 
     if (!selectedProject) {
+      setReadProject(null);
       setContainerStatus('none');
       setContainerInfo(null);
       return;
@@ -125,6 +148,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     )
       .then((res) => {
         if (res.status === 404) {
+          setReadProject(selectedProject);
           setContainerStatus('none');
           setContainerInfo(null);
           return null;
@@ -144,13 +168,14 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const replicas = deployment.spec?.replicas ?? 0;
         const readyReplicas = deployment.status?.readyReplicas ?? 0;
 
-        const containers: Array<{
-          env?: Array<{ name: string; value: string }>;
-          envFrom?: Array<{ secretRef: { name: string } }>;
-          volumeMounts?: Array<{ name: string; mountPath: string }>;
-        }> = deployment.spec?.template?.spec?.containers ?? [];
-        const primaryContainer = containers[0] ?? {};
+        const containers: Container[] = deployment.spec?.template?.spec?.containers ?? [];
+        const primaryContainer: Partial<Container> = findStorageContainer(containers) ?? {};
 
+        failedReadsRef.current = 0;
+        const version = `${namespace}/${deployment.metadata.uid}/${deployment.metadata.generation}`;
+        if (startRef.current.version !== version) startRef.current = { version, polls: 0 };
+
+        setReadProject(selectedProject);
         setContainerInfo({
           name,
           namespace,
@@ -161,10 +186,13 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           envFrom: primaryContainer.envFrom ?? [],
           volumes: deployment.spec?.template?.spec?.volumes ?? [],
           volumeMounts: primaryContainer.volumeMounts ?? [],
+          deployment,
         });
 
         const conditions: K8sCondition[] = deployment.status?.conditions ?? [];
-        const isDeploymentFailed = conditions.some(
+        // Until the cluster has seen a change, the conditions are those of the version before
+        const isObserved = (deployment.status?.observedGeneration ?? 0) >= (deployment.metadata.generation ?? 0);
+        const isDeploymentFailed = isObserved && conditions.some(
           (c) =>
             (c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded') ||
             (c.type === 'ReplicaFailure' && c.status === 'True'),
@@ -172,9 +200,10 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (replicas === 0) {
           setContainerStatus('stopped');
-        } else if (readyReplicas > 0) {
+        } else if (readyReplicas > 0 && isRolledOut(deployment)) {
+          startRef.current.polls = 0;
           setContainerStatus('running');
-        } else if (isDeploymentFailed) {
+        } else if (isDeploymentFailed || startRef.current.polls >= MAX_START_POLLS) {
           setContainerStatus('error');
         } else {
           setContainerStatus('starting');
@@ -182,6 +211,9 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        failedReadsRef.current += 1;
+        if (isStartingRef.current && failedReadsRef.current <= MAX_FAILED_READS) return;
+        setReadProject(selectedProject);
         setContainerStatus('error');
         setContainerInfo(null);
       });
@@ -193,18 +225,13 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [refreshContainerStatus]);
 
   useEffect(() => {
-    if (containerStatus !== 'starting') {
-      pollCountRef.current = 0;
-      return;
-    }
+    // An error can end by itself, for example when the cluster has room again or answers again
+    if (containerStatus !== 'starting' && containerStatus !== 'error') return;
+    const isStarting = containerStatus === 'starting';
     const intervalId = setInterval(() => {
-      if (pollCountRef.current >= MAX_START_POLLS) {
-        setContainerStatus('error');
-        return;
-      }
-      pollCountRef.current += 1;
+      if (isStarting) startRef.current.polls += 1;
       refreshContainerStatus();
-    }, 5000);
+    }, isStarting ? START_POLL_MS : ERROR_POLL_MS);
     return () => clearInterval(intervalId);
   }, [containerStatus, refreshContainerStatus]);
 
@@ -214,43 +241,9 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     prevStatusRef.current = containerStatus;
     if (containerStatus !== 'running' || prev === 'running' || !selectedProject) return;
 
-    storageService.readSettingsSecret(selectedProject).then((s) => {
-      const promises: Promise<unknown>[] = [
-        storageService.updateProxySettings(selectedProject, {
-          httpProxy: s.httpProxy ?? '',
-          httpsProxy: s.httpsProxy ?? '',
-          noProxy: s.noProxy,
-        }),
-        storageService.updateHuggingFaceSettings(selectedProject, {
-          hfToken: s.hfToken ?? '',
-        }),
-        storageService.updateMaxConcurrentTransfers(
-          selectedProject,
-          s.maxConcurrentTransfers ?? 2,
-        ),
-        storageService.updateMaxFilesPerPage(
-          selectedProject,
-          s.maxFilesPerPage ?? 100,
-        ),
-      ];
-      if (s.allowedFileExtensions || s.blockedFileExtensions) {
-        const allowed = s.allowedFileExtensions
-          ? s.allowedFileExtensions.split(',').map((e) => e.trim()).filter(Boolean)
-          : [];
-        const blocked = s.blockedFileExtensions
-          ? s.blockedFileExtensions.split(',').map((e) => e.trim()).filter(Boolean)
-          : [];
-        if (allowed.length > 0 || blocked.length > 0) {
-          promises.push(
-            storageService.updateFileExtensions(selectedProject, {
-              allowedExtensions: allowed,
-              blockedExtensions: blocked,
-            }),
-          );
-        }
-      }
-      Promise.all(promises).catch(() => {});
-    }).catch(() => {});
+    storageService.readSettingsSecret(selectedProject)
+      .then((settings) => applySettings(selectedProject, settings))
+      .catch(() => {});
   }, [containerStatus, selectedProject]);
 
   const contextValue = useMemo(

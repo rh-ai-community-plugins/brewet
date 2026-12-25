@@ -77,4 +77,16 @@ describe('usePVCs', () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
+
+  it('should not seem to have finished before the first answer', async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ items: [] }) });
+    const states: boolean[] = [];
+    const { result } = renderHook(() => {
+      const state = usePVCs('test-ns');
+      states.push(state.loading);
+      return state;
+    });
+    expect(states[0]).toBe(true);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+  });
 });

@@ -35,6 +35,7 @@ function getPageTitle(pathname: string): string {
 }
 
 const STATUS_CONFIG: Record<ContainerStatus, { text: string; color: 'grey' | 'green' | 'blue' | 'red' }> = {
+  loading: { text: 'Loading', color: 'grey' },
   none: { text: 'Not Set Up', color: 'grey' },
   stopped: { text: 'Stopped', color: 'grey' },
   running: { text: 'Running', color: 'green' },
@@ -64,7 +65,7 @@ export const BrewetToolbar: React.FC = () => {
   const statusConfig = STATUS_CONFIG[containerStatus];
   const canStart = containerStatus === 'stopped';
   const canStop = containerStatus === 'running' || containerStatus === 'starting' || containerStatus === 'error';
-  const hasContainer = containerStatus !== 'none';
+  const hasContainer = containerStatus !== 'none' && containerStatus !== 'loading';
 
   const handleStartStop = useCallback(() => {
     if (isActioning) return;
@@ -132,7 +133,7 @@ export const BrewetToolbar: React.FC = () => {
                 </span>
               </ToolbarItem>
 
-              {!hasContainer && (
+              {containerStatus === 'none' && (
                 <ToolbarItem>
                   <Button
                     variant="primary"
@@ -204,8 +205,8 @@ export const BrewetToolbar: React.FC = () => {
           {deleteError && (
             <Alert variant="danger" isInline title={deleteError} className="pf-v6-u-mb-md" />
           )}
-          This will delete the storage backend Deployment, Service, and NetworkPolicy
-          in project <strong>{selectedProject}</strong>. This action cannot be undone.
+          This will delete the storage backend Deployment, Service, NetworkPolicy, and settings
+          Secret in project <strong>{selectedProject}</strong>. This action cannot be undone.
         </ModalBody>
         <ModalFooter>
           <Button
