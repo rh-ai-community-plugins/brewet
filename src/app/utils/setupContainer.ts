@@ -1,5 +1,5 @@
 import type { ContainerConfig, ContainerSettings, CreateResourceResult } from '~/app/types/k8s';
-import { createResource, K8sError, readIfExists, updateSettingsSecret } from '~/app/utils/k8sApi';
+import { createResource, deleteResource, readIfExists, UnclearWriteError, updateSettingsSecret } from '~/app/utils/k8sApi';
 import {
   buildDeployment,
   buildNetworkPolicy,
@@ -59,7 +59,7 @@ export async function setUpContainer(
         return [failure(kind, 'Brewet is already set up in this project. Nothing was changed. Close this window and use "Edit Brewet configuration" (pencil icon) instead.')];
       }
       if (found.metadata.labels?.['app.kubernetes.io/part-of'] !== 'brewet' || !includes(found.spec, body.spec)) {
-        return [failure(kind, `"${name}" already exists in this project, but cannot be used. Nothing was changed. Rename or delete it, then try again.`)];
+        return [failure(kind, `"${name}" already exists in this project, but does not fit. Nothing was changed. If it is not needed, delete it with "oc delete ${kind.toLowerCase()} ${name} -n ${project}", then try again.`)];
       }
       existing.add(kind);
     } catch (err) {
@@ -69,6 +69,7 @@ export async function setUpContainer(
 
   const results: CreateResourceResult[] = [];
   const created: Wanted[] = [];
+  const found: Wanted[] = [];
   for (const item of wanted) {
     const { kind, url, body } = item;
     try {
@@ -77,21 +78,15 @@ export async function setUpContainer(
         created.push(item);
       } else if (kind === 'Secret') {
         const settings = config.settings ?? {};
-        const entered = (Object.keys(settings) as (keyof ContainerSettings)[])
-          .filter((field) => settings[field] !== undefined);
-        await updateSettingsSecret(project, settingsToStringData(settings, entered));
+        await updateSettingsSecret(project, settingsToStringData(settings, Object.keys(settings) as (keyof ContainerSettings)[]));
       }
       results.push({ resource: kind, success: true, ...(existing.has(kind) && { existed: true }) });
     } catch (err) {
-      if (kind === 'Deployment' && err instanceof K8sError && err.status === 409) {
-        // Its Deployment uses the other objects
-        return [...results, failure(kind, 'Someone else is setting up Brewet in this project. Close this window and use "Edit Brewet configuration" (pencil icon) once it is shown as set up.')];
-      }
-      // Without an answer of the cluster, the object may have been created all the same
-      if (!existing.has(kind) && !(err instanceof K8sError && err.status < 500)) {
+      if (!existing.has(kind) && err instanceof UnclearWriteError) {
         try {
           if (await readIfExists(`${url}/${body.metadata.name}`)) {
             // Not in `created`: it cannot be told who created it
+            found.push(item);
             results.push({ resource: kind, success: true });
             continue;
           }
@@ -100,25 +95,34 @@ export async function setUpContainer(
           return [...results, failure(kind, `${messageOf(err)}. It is not known whether it was created, so everything created before was left in place. Close this window. If Brewet is shown as set up then, edit or delete it, otherwise set it up again.`)];
         }
       }
-      const left = await remove(created);
-      results.push(failure(kind, `${messageOf(err)}${left.length < created.length ? '. What was created before was removed again.' : ''}`));
-      results.push(...left.map((other) => failure(other, 'It was created, but could not be removed again. Setting up Brewet again will use it.')));
-      return results;
+      return [...results, failure(kind, `${messageOf(err)}. ${await rollBack(project, wanted, created, found)}`)];
     }
   }
   return results;
 }
 
-/** Removes the objects, and returns the kinds of those that may still exist */
-async function remove(created: Wanted[]): Promise<string[]> {
-  const left: string[] = [];
-  for (const { kind, url, body } of [...created].reverse()) {
+/** Removes what was created, unless a Deployment uses it by now, and tells what was done */
+async function rollBack(project: string, wanted: Wanted[], created: Wanted[], found: Wanted[]): Promise<string> {
+  if (created.length + found.length === 0) return 'Nothing was created.';
+  const kinds = (items: Wanted[]) => items.map(({ kind }) => kind).join(', ');
+  const deployment = wanted[wanted.length - 1];
+  try {
+    if (await readIfExists(`${deployment.url}/${deployment.body.metadata.name}`)) {
+      return 'Someone else has set up Brewet in this project at the same time, so nothing was removed. Close this window and use "Edit Brewet configuration" (pencil icon).';
+    }
+  } catch {
+    return `${kinds([...created, ...found])}: created before, and left in place, because the cluster could not be asked whether they are in use. Setting up Brewet again uses them.`;
+  }
+  // Those in `found` may be of someone else
+  const left = [...found];
+  for (const item of [...created].reverse()) {
     try {
-      const res = await fetch(`${url}/${body.metadata.name}`, { method: 'DELETE' });
-      if (!res.ok && res.status !== 404) left.push(kind);
+      await deleteResource(`${item.url}/${item.body.metadata.name}`);
     } catch {
-      left.push(kind);
+      left.push(item);
     }
   }
-  return left;
+  if (left.length === 0) return 'What was created before was removed again.';
+  const commands = left.map(({ kind, body }) => `"oc delete ${kind.toLowerCase()} ${body.metadata.name} -n ${project}"`);
+  return `${kinds(left)}: created before, and not removed again. Setting up Brewet again uses them. To remove them, run ${commands.join(' and ')}.`;
 }

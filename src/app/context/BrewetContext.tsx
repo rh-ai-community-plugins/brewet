@@ -3,9 +3,9 @@ import { useLocation } from 'react-router-dom';
 import { useProjects, Project } from '~/app/hooks/useProjects';
 import { useFavoriteProjects } from '~/app/hooks/useFavoriteProjects';
 import { storageService } from '~/app/services/storageService';
-import type { Container, EnvFromSource, EnvVar, Volume, VolumeMount } from '~/app/types/k8s';
+import type { Container, Deployment, EnvFromSource, EnvVar, Volume, VolumeMount } from '~/app/types/k8s';
 import { applySettings } from '~/app/utils/applySettings';
-import { findStorageContainer } from '~/app/utils/deploymentUpdate';
+import { findStorageContainer, isRolledOut } from '~/app/utils/deploymentUpdate';
 
 /** 'loading' until the Deployment of the selected project was looked for the first time */
 export type ContainerStatus = 'loading' | 'none' | 'stopped' | 'running' | 'starting' | 'error';
@@ -20,6 +20,8 @@ export interface ContainerInfo {
   envFrom?: EnvFromSource[];
   volumes?: Volume[];
   volumeMounts?: VolumeMount[];
+  /** The whole object, as it was read */
+  deployment?: Deployment;
 }
 
 export interface BrewetContextValue {
@@ -171,10 +173,13 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           envFrom: primaryContainer.envFrom ?? [],
           volumes: deployment.spec?.template?.spec?.volumes ?? [],
           volumeMounts: primaryContainer.volumeMounts ?? [],
+          deployment,
         });
 
         const conditions: K8sCondition[] = deployment.status?.conditions ?? [];
-        const isDeploymentFailed = conditions.some(
+        // Until the cluster has seen a change, the conditions are those of the version before
+        const isObserved = (deployment.status?.observedGeneration ?? 0) >= (deployment.metadata.generation ?? 0);
+        const isDeploymentFailed = isObserved && conditions.some(
           (c) =>
             (c.type === 'Progressing' && c.status === 'False' && c.reason === 'ProgressDeadlineExceeded') ||
             (c.type === 'ReplicaFailure' && c.status === 'True'),
@@ -182,7 +187,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (replicas === 0) {
           setContainerStatus('stopped');
-        } else if (readyReplicas > 0) {
+        } else if (readyReplicas > 0 && isRolledOut(deployment)) {
           setContainerStatus('running');
         } else if (isDeploymentFailed) {
           setContainerStatus('error');

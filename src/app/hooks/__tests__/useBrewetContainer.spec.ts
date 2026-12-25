@@ -118,7 +118,7 @@ describe('useBrewetContainer', () => {
         status: 200,
         json: () => Promise.resolve(mockDeployment),
       })
-      .mockResolvedValue({ ok: true, status: 200 });
+      .mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve({ kind: 'Status' }) });
 
     const { result } = renderHook(() => useBrewetContainer(), { wrapper });
 
@@ -140,12 +140,24 @@ describe('useBrewetContainer', () => {
     expect(deleteCalls[3][0]).toContain('secrets');
   });
 
+  it('should not take a login page for a deleted object', async () => {
+    localStorage.setItem('brewet.selected-project', 'test-ns');
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.reject(new Error('not JSON')) });
+    const { result } = renderHook(() => useBrewetContainer(), { wrapper });
+    let success = true;
+    await act(async () => { success = await result.current.deleteContainer(); });
+    expect(success).toBe(false);
+    expect((global.fetch as jest.Mock).mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
+  });
+
   it('should create secret, deployment, service, and network policy', async () => {
     localStorage.setItem('brewet.selected-project', 'test-ns');
 
-    global.fetch = jest.fn().mockImplementation((_url: string, init?: RequestInit) => Promise.resolve(
-      init?.method === 'POST'
-        ? { ok: true, status: 201, json: () => Promise.resolve({}) }
+    global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => Promise.resolve(
+      url === '/brewet/api/config'
+        ? { ok: true, status: 200, json: () => Promise.resolve({ bffNamespace: 'bff' }) }
+        : init?.method === 'POST'
+        ? { ok: true, status: 201, json: () => Promise.resolve({ metadata: { resourceVersion: '1' } }) }
         : { ok: false, status: 404, text: () => Promise.resolve('') },
     ));
 
@@ -176,7 +188,10 @@ describe('useBrewetContainer', () => {
     localStorage.setItem('brewet.selected-project', 'test-ns');
 
     let callCount = 0;
-    global.fetch = jest.fn().mockImplementation((_url: string, init?: RequestInit) => {
+    global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/brewet/api/config') {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ bffNamespace: 'bff' }) });
+      }
       if (!init?.method || init.method === 'GET') {
         return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
       }
@@ -185,9 +200,9 @@ describe('useBrewetContainer', () => {
         if (callCount === 2) {
           return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('error') });
         }
-        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({}) });
+        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ metadata: { resourceVersion: '1' } }) });
       }
-      return Promise.resolve({ ok: true, status: 200 });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ kind: 'Status' }) });
     });
 
     const { result } = renderHook(() => useBrewetContainer(), { wrapper });
@@ -216,7 +231,10 @@ describe('useBrewetContainer', () => {
   it('should not replace or delete objects that someone else creates at the same time (409)', async () => {
     localStorage.setItem('brewet.selected-project', 'test-ns');
 
-    global.fetch = jest.fn().mockImplementation((_url: string, init?: RequestInit) => {
+    global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/brewet/api/config') {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ bffNamespace: 'bff' }) });
+      }
       if (!init?.method || init.method === 'GET') {
         return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
       }
@@ -226,7 +244,7 @@ describe('useBrewetContainer', () => {
       if (init.method === 'PUT') {
         return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
       }
-      return Promise.resolve({ ok: true, status: 200 });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ kind: 'Status' }) });
     });
 
     const { result } = renderHook(() => useBrewetContainer(), { wrapper });
@@ -311,20 +329,23 @@ describe('useBrewetContainer', () => {
     const abortError = Object.assign(new Error('AbortError'), { name: 'AbortError' });
 
     let postCallCount = 0;
-    global.fetch = jest.fn().mockImplementation((_url: string, init?: RequestInit) => {
+    global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/brewet/api/config') {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ bffNamespace: 'bff' }) });
+      }
       if (!init?.method || init.method === 'GET') {
         return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
       }
       if (init.method === 'POST') {
         postCallCount++;
         if (postCallCount === 1) {
-          return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({}) });
+          return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve({ metadata: { resourceVersion: '1' } }) });
         }
         // Second POST (Service) throws AbortError
         abortCalled = true;
         return Promise.reject(abortError);
       }
-      return Promise.resolve({ ok: true, status: 200 });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ kind: 'Status' }) });
     });
 
     const { result } = renderHook(() => useBrewetContainer(), { wrapper });

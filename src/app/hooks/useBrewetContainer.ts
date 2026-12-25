@@ -1,8 +1,16 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerConfig, ContainerUpdate, CreateResourceResult, Deployment } from '~/app/types/k8s';
-import { startsNewPod, updateDeployment } from '~/app/utils/deploymentUpdate';
-import { findMissingSecrets, readResource, replaceResource, updateSettingsSecret } from '~/app/utils/k8sApi';
+import { findStorageContainer, startsNewPod, updateDeployment } from '~/app/utils/deploymentUpdate';
+import {
+  deleteResource,
+  findMissingSecrets,
+  readResource,
+  replaceResource,
+  UnclearWriteError,
+  updateSettingsSecret,
+  writeResource,
+} from '~/app/utils/k8sApi';
 import { DEPLOYMENT_NAME, SETTINGS_SECRET_NAME, settingsToStringData } from '~/app/utils/k8sResources';
 import { setUpContainer } from '~/app/utils/setupContainer';
 
@@ -11,19 +19,15 @@ let bffNamespaceCache: string | null = null;
 
 async function fetchBffNamespace(): Promise<string> {
   if (bffNamespaceCache) return bffNamespaceCache;
-  try {
-    const res = await fetch(`${BFF_BASE}/config`);
-    if (res.ok) {
-      const data = await res.json();
-      if (typeof data.bffNamespace === 'string' && data.bffNamespace) {
-        bffNamespaceCache = data.bffNamespace;
-        return data.bffNamespace;
-      }
-    }
-  } catch {
-    // BFF unreachable (e.g. local dev without BFF running)
+  // Not JSON if the dashboard does not know the BFF: it then answers with its own page
+  const data = await fetch(`${BFF_BASE}/config`)
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null);
+  if (typeof data?.bffNamespace !== 'string' || !data.bffNamespace) {
+    throw new Error('does not answer, and without it the storage backend could not be reached. Nothing was created. Try again later, or ask your administrator');
   }
-  return 'cp-brewet';
+  bffNamespaceCache = data.bffNamespace;
+  return data.bffNamespace;
 }
 
 /** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
@@ -35,7 +39,14 @@ async function saveContainer(project: string, update: ContainerUpdate): Promise<
   try {
     // Tried before the first write, so that a Deployment that cannot be updated leaves nothing half done
     const deployment = await readResource<Deployment>(deployUrl);
-    const missing = await findMissingSecrets(project, deployment, update.dataConnectionNames);
+    const envFrom = findStorageContainer(deployment.spec.template.spec.containers)?.envFrom ?? [];
+    const dataConnection = update.dataConnection?.metadata.name;
+    const missing = await findMissingSecrets(
+      project, [...envFrom, ...(dataConnection ? [{ secretRef: { name: dataConnection } }] : [])],
+    );
+    if (dataConnection && missing.includes(dataConnection)) {
+      throw new Error(`the Data Connection "${dataConnection}" no longer exists. Close this window, open it again and choose another one`);
+    }
     const change = (current: Deployment) => updateDeployment(current, update, missing);
     change(deployment);
 
@@ -45,11 +56,16 @@ async function saveContainer(project: string, update: ContainerUpdate): Promise<
     results.push({ resource, success: true });
 
     resource = 'Deployment';
-    const { before, after } = await replaceResource<Deployment>(deployUrl, change);
-    results.push({ resource, success: true, newPod: startsNewPod(before, after) });
+    const { before, after, saved } = await replaceResource<Deployment>(deployUrl, change);
+    results.push({ resource, success: true, newPod: startsNewPod(before, after), generation: saved.metadata.generation });
   } catch (err: unknown) {
     console.error('Update operation failed:', err);
-    results.push({ resource, success: false, error: err instanceof Error ? err.message : String(err) });
+    results.push({
+      resource,
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+      unclear: err instanceof UnclearWriteError,
+    });
   }
   return results;
 }
@@ -89,21 +105,17 @@ export function useBrewetContainer() {
       setIsActioning(true);
 
       try {
-        const res = await fetch(
+        await writeResource(
+          'PUT',
           `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}/scale`,
           {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              apiVersion: 'autoscaling/v1',
-              kind: 'Scale',
-              metadata: { name: DEPLOYMENT_NAME, namespace: selectedProject },
-              spec: { replicas },
-            }),
-            signal: controller.signal,
+            apiVersion: 'autoscaling/v1',
+            kind: 'Scale',
+            metadata: { name: DEPLOYMENT_NAME, namespace: selectedProject },
+            spec: { replicas },
           },
+          controller.signal,
         );
-        if (!res.ok) throw new Error(`Scale request failed: ${res.status}`);
         scheduleRefresh();
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -137,13 +149,7 @@ export function useBrewetContainer() {
 
     try {
       for (const { url } of resources) {
-        const res = await fetch(url, {
-          method: 'DELETE',
-          signal: controller.signal,
-        });
-        if (!res.ok && res.status !== 404) {
-          throw new Error(`Delete failed: ${res.status}`);
-        }
+        await deleteResource(url, controller.signal);
       }
       scheduleRefresh();
       return true;
@@ -163,7 +169,13 @@ export function useBrewetContainer() {
       if (!selectedProject) return [];
       setIsActioning(true);
       try {
-        return await setUpContainer(selectedProject, config, await fetchBffNamespace());
+        let bffNamespace: string;
+        try {
+          bffNamespace = await fetchBffNamespace();
+        } catch (err: unknown) {
+          return [{ resource: 'The Brewet service of the dashboard (BFF)', success: false, error: (err as Error).message }];
+        }
+        return await setUpContainer(selectedProject, config, bffNamespace);
       } finally {
         refreshContainerStatus();
         setIsActioning(false);

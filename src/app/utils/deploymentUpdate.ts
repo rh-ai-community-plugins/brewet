@@ -2,11 +2,18 @@ import type {
   Container,
   ContainerUpdate,
   Deployment,
+  DeploymentStrategy,
   EnvFromSource,
   PodSpec,
   VolumeMount,
 } from '~/app/types/k8s';
-import { CONTAINER_IMAGE_DEFAULT, CONTAINER_NAME, SETTINGS_SECRET_NAME, volumeName } from '~/app/utils/k8sResources';
+import {
+  CONTAINER_IMAGE_DEFAULT,
+  CONTAINER_NAME,
+  PVC_STRATEGY,
+  SETTINGS_SECRET_NAME,
+  volumeName,
+} from '~/app/utils/k8sResources';
 
 const PATHS_VARIABLE = 'LOCAL_STORAGE_PATHS';
 
@@ -96,6 +103,11 @@ function updateMounts(pod: PodSpec, container: Container, update: ContainerUpdat
 
   const changed = chosen.flatMap(({ claimName, mountPath }) =>
     (mountPath === undefined ? [] : [{ claimName, mountPath, mount: mountsOf(claimName)[0] }]));
+  // Further paths of the same PVC are kept, unless it was deselected in the meantime
+  const extra = changed.flatMap(({ claimName }) => mountsOf(claimName).slice(1).filter(({ mountPath }) =>
+    !update.pvcMounts.some((chosenMount) => chosenMount.pvc.metadata.name === claimName && chosenMount.mountPath === mountPath)));
+  container.volumeMounts = container.volumeMounts?.filter((mount) => !extra.includes(mount));
+  paths = paths.filter((path) => !extra.some(({ mountPath }) => mountPath === path));
   // All paths are taken out before the new ones are added: two PVCs can swap theirs
   const left = changed.flatMap(({ mount }) => (mount ? [mount.mountPath] : []));
   const added = changed.map(({ mountPath }) => mountPath);
@@ -124,6 +136,21 @@ function updateMounts(pod: PodSpec, container: Container, update: ContainerUpdat
   else container.env = [...env, { name: PATHS_VARIABLE, value: paths.join(',') }];
 }
 
+export const usesPvcs = ({ spec }: Deployment): boolean =>
+  (spec.template.spec.volumes ?? []).some(({ persistentVolumeClaim }) => persistentVolumeClaim);
+
+/** Whether nobody chose the strategy: the cluster fills in these values */
+function isDefaultStrategy({ type = 'RollingUpdate', rollingUpdate }: DeploymentStrategy = {}): boolean {
+  const { maxSurge = '25%', maxUnavailable = '25%' } = rollingUpdate ?? {};
+  return type === 'RollingUpdate' && maxSurge === '25%' && maxUnavailable === '25%';
+}
+
+/** Whether a new pod may wait for a PVC that the old one still holds, by a strategy that somebody chose */
+export function mayWaitForPvc(deployment: Deployment): boolean {
+  const { type = 'RollingUpdate', rollingUpdate } = deployment.spec.strategy ?? {};
+  return usesPvcs(deployment) && type === 'RollingUpdate' && parseInt(String(rollingUpdate?.maxSurge ?? '25%'), 10) !== 0;
+}
+
 /**
  * The Deployment with the image of this plugin version and the edited values. Everything else is
  * returned as it is, also what Brewet does not know.
@@ -141,11 +168,19 @@ export function updateDeployment(
   container.image = image;
   updateEnvFrom(container, update, missingSecrets);
   updateMounts(pod, container, update);
+  if (usesPvcs(next) && isDefaultStrategy(next.spec.strategy)) next.spec.strategy = PVC_STRATEGY;
   return next;
+}
+
+/** Whether all pods are of the current version. It does not tell whether they are ready. */
+export function isRolledOut({ metadata, spec, status = {} }: Deployment): boolean {
+  if ((status.observedGeneration ?? 0) < (metadata.generation ?? 0)) return false;
+  return Boolean(spec.paused) || (status.replicas ?? 0) <= (status.updatedReplicas ?? 0);
 }
 
 /** Whether the saved Deployment starts a pod now, or has none until it is started */
 export function startsNewPod(before: Deployment, after: Deployment): boolean {
   if (after.spec.replicas === 0) return true;
-  return !after.spec.paused && JSON.stringify(before.spec.template) !== JSON.stringify(after.spec.template);
+  if (after.spec.paused) return false;
+  return !isRolledOut(before) || JSON.stringify(before.spec.template) !== JSON.stringify(after.spec.template);
 }

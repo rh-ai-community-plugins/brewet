@@ -36,11 +36,24 @@ const goTo = async (name: string) => {
 const saveButton = () => screen.getByRole('button', { name: 'Save' });
 const save = async () => { await act(async () => { fireEvent.click(saveButton()); }); };
 const closed = () => waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+/** Saved, and the storage backend restarts */
+const restarted = async () => {
+  expect(await screen.findByRole('dialog', { name: 'Configuration saved' })).toHaveTextContent(/restarts.*not available for a moment/);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]);
+  await closed();
+};
+/** The pods of the saved version are ready */
+const rollOut = (path: string) => {
+  const deployment = cluster.get(path);
+  deployment.status = { observedGeneration: deployment.metadata.generation, replicas: 1, updatedReplicas: 1, readyReplicas: 1 };
+  cluster.add(path, deployment);
+};
 const pvcRow = (name: string) => screen.getByText(name, { selector: 'td' }).closest('tr')!;
 
 const withoutVersion = (object: any) => {
   const metadata = { ...object.metadata };
   delete metadata.resourceVersion;
+  delete metadata.generation;
   return { ...object, metadata };
 };
 /** The stored object before, with the expected changes */
@@ -67,7 +80,7 @@ describe('Saving the configuration without a change', () => {
     await open();
     await goTo('Review');
     await save();
-    await closed();
+    await restarted();
 
     expect(withoutVersion(cluster.get(one.deployment))).toEqual(
       expected(deployment, (d) => { container(d).image = CONTAINER_IMAGE_DEFAULT; }),
@@ -113,7 +126,7 @@ describe('Saving changes', () => {
     fireEvent.change(screen.getByLabelText('No Proxy'), { target: { value: '.example.com' } });
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
 
     expect(cluster.secret(one.secret)).toEqual({ ...values, HF_TOKEN: '', NO_PROXY: '.example.com' });
     expect({ ...withoutVersion(cluster.get(one.secret)), data: undefined })
@@ -132,7 +145,7 @@ describe('Saving changes', () => {
     await next();
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
 
     expect(withoutVersion(cluster.get(one.deployment))).toEqual(expected(deployment, (d) => {
       const target = container(d);
@@ -163,7 +176,7 @@ describe('Saving changes', () => {
       return undefined;
     };
     await save();
-    await closed();
+    await restarted();
 
     expect(writes).toBe(2);
     expect(cluster.get(one.deployment).metadata.annotations).toEqual({
@@ -179,7 +192,7 @@ describe('Saving changes', () => {
     fireEvent.click(screen.getByRole('radio', { name: 's3-two' }));
     await goTo('Review');
     await save();
-    await closed();
+    await restarted();
     fireEvent.click(await screen.findByRole('button', { name: 'Edit Brewet configuration' }));
     await waitFor(() => expect(screen.getByRole('radio', { name: 's3-two' })).toBeChecked());
   });
@@ -191,7 +204,7 @@ describe('Saving changes', () => {
     fireEvent.change(screen.getByLabelText('API Token'), { target: { value: 'hf_new' } });
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
     expect(cluster.secret(one.secret)).toEqual({ HF_TOKEN: 'hf_new' });
   });
 
@@ -205,7 +218,7 @@ describe('Saving changes', () => {
     await next();
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
     const { envFrom, volumeMounts } = container(cluster.get(one.deployment));
     expect(volumeMounts).toHaveLength(3);
     expect(envFrom).toEqual([
@@ -268,7 +281,7 @@ describe('Reading the current configuration', () => {
     expect(screen.getByLabelText('API Token')).toHaveValue('hf_two');
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
     expect(cluster.get(paths('two').secret)).toEqual(secret);
     expect(container(cluster.get(paths('two').deployment)).envFrom[1]).toEqual({ secretRef: { name: 's3-one' } });
   });
@@ -310,7 +323,7 @@ describe('Reading the current configuration', () => {
     expect(screen.getByLabelText('API Token')).toHaveValue('hf_two');
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
     expect(cluster.secret(paths('two').secret).HF_TOKEN).toBe('hf_two');
     expect(container(cluster.get(paths('two').deployment)).image).toBe(CONTAINER_IMAGE_DEFAULT);
     expect(cluster.get(one.deployment)).toEqual(before);
@@ -339,14 +352,14 @@ describe('Saving that fails', () => {
     fireEvent.change(screen.getByLabelText('API Token'), { target: { value: 'hf_one' } });
     await goToReviewFromConfiguration();
     await save();
-    await closed();
+    await restarted();
     expect(cluster.secret(one.secret)).toEqual(values);
     expect(container(cluster.get(one.deployment)).image).toBe(CONTAINER_IMAGE_DEFAULT);
   });
 
   it.each([
     ['the Deployment cannot be read', 'GET', () => one.deployment],
-    ['the Secret is refused', 'PUT', () => one.secret],
+    ['the Secret cannot be read', 'GET', () => one.secret],
   ])('should tell that nothing was changed if %s', async (_name, refusedMethod, refusedPath) => {
     const before = [cluster.get(one.deployment), cluster.get(one.secret)];
     await open();
@@ -390,5 +403,222 @@ describe('Saving that fails', () => {
     await closed();
     expect(cluster.backend['one/settings/huggingface']).toEqual({ hfToken: 'hf_new' });
     expect(cluster.backend['one/settings/max-files-per-page']).toEqual({ maxFilesPerPage: 250 });
+  });
+});
+
+describe('Restarting the storage backend', () => {
+  /** As created by an earlier version of Brewet, with the values that the cluster fills in */
+  const useDefaultStrategy = () => {
+    const deployment = cluster.get(one.deployment);
+    deployment.spec.strategy = { type: 'RollingUpdate', rollingUpdate: { maxSurge: '25%', maxUnavailable: '25%' } };
+    cluster.add(one.deployment, deployment);
+    return deployment;
+  };
+
+  it('should end the old pod first, so that the new one can use the PVCs', async () => {
+    const deployment = useDefaultStrategy();
+    await open();
+    await goTo('Review');
+    expect(screen.getByText(/running transfers stop/)).toBeInTheDocument();
+    expect(screen.queryByText(/update strategy of its own/)).not.toBeInTheDocument();
+    await save();
+    await restarted();
+    expect(withoutVersion(cluster.get(one.deployment))).toEqual(expected(deployment, (d) => {
+      container(d).image = CONTAINER_IMAGE_DEFAULT;
+      d.spec.strategy = { type: 'Recreate' };
+    }));
+  });
+
+  it('should show Brewet as running only when the new pod runs', async () => {
+    await open();
+    await goTo('Review');
+    let answer!: () => void;
+    const slow = new Promise<undefined>((resolve) => { answer = () => resolve(undefined); });
+    let isSaved = false;
+    cluster.intercept = (method, path) => {
+      if (path !== one.deployment) return undefined;
+      if (method === 'PUT') isSaved = true;
+      return method === 'GET' && isSaved ? slow : undefined;
+    };
+    await save();
+    // The state before is still the last one that was read
+    expect(await screen.findByText(/Brewet is starting/)).toBeInTheDocument();
+    await act(async () => { answer(); });
+    expect(screen.getByText(/Brewet is starting/)).toBeInTheDocument();
+    expect(screen.getByText('Starting')).toBeInTheDocument();
+    rollOut(one.deployment);
+    await waitFor(() => expect(screen.getByText(/Brewet is running/)).toBeInTheDocument(), { timeout: 7000 });
+  }, 10000);
+
+  it('should not warn if no pod is replaced', async () => {
+    const deployment = cluster.get(one.deployment);
+    container(deployment).image = CONTAINER_IMAGE_DEFAULT;
+    cluster.add(one.deployment, deployment);
+    await open();
+    await goTo('Review');
+    expect(screen.queryByText(/running transfers stop/)).not.toBeInTheDocument();
+    await save();
+    await closed();
+  });
+
+  it('should keep a strategy that somebody chose, and explain it', async () => {
+    const deployment = useDefaultStrategy();
+    deployment.spec.strategy.rollingUpdate = { maxSurge: 1, maxUnavailable: 0 };
+    cluster.add(one.deployment, deployment);
+    await open();
+    await goTo('Review');
+    expect(screen.getByText(/update strategy of its own/)).toBeInTheDocument();
+    await save();
+    await restarted();
+    expect(cluster.get(one.deployment).spec.strategy).toEqual(deployment.spec.strategy);
+  });
+});
+
+describe('Answers that are not clear', () => {
+  const html = { status: 200, body: '<html>Log in</html>' };
+
+  it.each([
+    ['Secret', () => one.secret, /not known whether the settings were saved/],
+    ['Deployment', () => one.deployment, /settings were saved, but it is not known whether the storage backend was updated/],
+  ])('should not take a login page for a saved %s', async (_name, path, message) => {
+    await open();
+    await goTo('Configuration');
+    fireEvent.change(screen.getByLabelText('API Token'), { target: { value: 'hf_new' } });
+    await goToReviewFromConfiguration();
+    cluster.intercept = (method, requested) => (method === 'PUT' && requested === path() ? html : undefined);
+    await save();
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing was changed|keeps running as before/)).not.toBeInTheDocument();
+    cluster.intercept = () => undefined;
+    await save();
+    await restarted();
+  });
+
+  it('should not close while saving', async () => {
+    let answer!: () => void;
+    const slow = new Promise<undefined>((resolve) => { answer = () => resolve(undefined); });
+    await open();
+    await goTo('Review');
+    cluster.intercept = (method) => (method === 'PUT' ? slow : undefined);
+    await save();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]);
+    fireEvent.keyDown(document, { key: 'Escape', code: 'Escape', keyCode: 27 });
+    expect(screen.getByRole('dialog', { name: 'Edit Brewet configuration' })).toBeInTheDocument();
+    await act(async () => { answer(); });
+    await restarted();
+  });
+});
+
+describe('What was set by hand', () => {
+  const change = (edit: (deployment: any) => void) => {
+    const deployment = cluster.get(one.deployment);
+    edit(deployment);
+    cluster.add(one.deployment, deployment);
+    return deployment;
+  };
+
+  it.each([
+    ['Data Connections', () => one.secrets],
+    ['PVCs', () => one.pvcs],
+  ])('should be kept if the %s are read last', async (_name, path) => {
+    const deployment = cluster.get(one.deployment);
+    let answer!: () => void;
+    const slow = new Promise<undefined>((resolve) => { answer = () => resolve(undefined); });
+    cluster.intercept = (_method, requested) => (requested === path() ? slow : undefined);
+    await open();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+    await act(async () => { answer(); });
+    await goTo('PVC Selection');
+    expect(within(pvcRow('models')).getByRole('textbox')).toHaveValue('/mnt/models');
+    expect(within(pvcRow('models')).queryByText('Not found')).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Back' })[0]);
+    expect(screen.getByRole('radio', { name: 's3-one' })).toBeChecked();
+    for (let i = 0; i < 3; i++) await next();
+    await save();
+    await restarted();
+    expect(withoutVersion(cluster.get(one.deployment))).toEqual(
+      expected(deployment, (d) => { container(d).image = CONTAINER_IMAGE_DEFAULT; }),
+    );
+  });
+
+  it('should keep an unusual mount path, but check a changed one', async () => {
+    const deployment = change((d) => {
+      container(d).env[1].value = '/data with space,/scratch';
+      container(d).volumeMounts[1].mountPath = '/data with space';
+    });
+    await open();
+    await goTo('PVC Selection');
+    const input = () => within(pvcRow('models')).getByRole('textbox');
+    fireEvent.change(input(), { target: { value: 'relative' } });
+    await next();
+    await next();
+    expect(saveButton()).toBeDisabled();
+    expect(screen.getByText(/mount path for models: Must be an absolute path/)).toBeInTheDocument();
+    step('PVC Selection');
+    fireEvent.change(input(), { target: { value: '/data with space' } });
+    await next();
+    await next();
+    await save();
+    await restarted();
+    expect(container(cluster.get(one.deployment)).volumeMounts).toEqual(container(deployment).volumeMounts);
+  });
+
+  it('should keep the second path of a PVC when the first one is changed', async () => {
+    const deployment = change((d) => {
+      container(d).env[1].value = '/mnt/models,/scratch,/mnt/more';
+      container(d).volumeMounts.push({ name: 'pvc-models', mountPath: '/mnt/more', subPath: 'more' });
+    });
+    await open();
+    await goTo('PVC Selection');
+    expect(within(pvcRow('models')).getByText(/Also mounted at \/mnt\/more/)).toBeInTheDocument();
+    fireEvent.change(within(pvcRow('models')).getByRole('textbox'), { target: { value: '/new' } });
+    await next();
+    await goToReviewFromConfiguration();
+    await save();
+    await restarted();
+    expect(withoutVersion(cluster.get(one.deployment))).toEqual(expected(deployment, (d) => {
+      container(d).image = CONTAINER_IMAGE_DEFAULT;
+      container(d).env[1].value = '/scratch,/mnt/more,/new';
+      container(d).volumeMounts[1].mountPath = '/new';
+    }));
+  });
+
+  it('should tell which Secrets no longer exist, and remove only those', async () => {
+    cluster.objects.delete(`${one.secrets}/s3-one`);
+    await open();
+    expect(await screen.findByText(/No longer in this project: s3-one$/)).toBeInTheDocument();
+    expect(screen.getByText(/Other Secrets in use: by-hand$/)).toBeInTheDocument();
+    for (let i = 0; i < 3; i++) await next();
+    await save();
+    await restarted();
+    expect(container(cluster.get(one.deployment)).envFrom).toEqual([
+      { configMapRef: { name: 'ca' } },
+      { secretRef: { name: 'by-hand' } },
+      { secretRef: { name: 'brewet-storage-backend-settings' } },
+    ]);
+  });
+
+  it('should keep Secrets that are optional or cannot be read', async () => {
+    const deployment = change((d) => { container(d).envFrom.push({ secretRef: { name: 'gone', optional: true } }); });
+    cluster.intercept = (_method, path) => (path.endsWith('/secrets/by-hand') ? { status: 403, body: { message: 'no' } } : undefined);
+    await open();
+    await goTo('Review');
+    step('Data Connection');
+    expect(screen.queryByText(/No longer in this project/)).not.toBeInTheDocument();
+    for (let i = 0; i < 3; i++) await next();
+    await save();
+    await restarted();
+    expect(container(cluster.get(one.deployment)).envFrom).toEqual(container(deployment).envFrom);
+  });
+
+  it('should not save a Data Connection that was deleted while the form was open', async () => {
+    const before = [cluster.get(one.deployment), cluster.get(one.secret)];
+    await open();
+    await goTo('Review');
+    cluster.objects.delete(`${one.secrets}/s3-one`);
+    await save();
+    expect(screen.getByText(/Nothing was changed.*"s3-one" no longer exists/)).toBeInTheDocument();
+    expect([cluster.get(one.deployment), cluster.get(one.secret)]).toEqual(before);
   });
 });

@@ -1,10 +1,10 @@
-import type { Deployment } from '~/app/types/k8s';
+import type { EnvFromSource } from '~/app/types/k8s';
 import { buildSettingsSecret, SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
 
 const MAX_ATTEMPTS = 5;
 
 interface Resource {
-  metadata: { resourceVersion?: string; labels?: Record<string, string> };
+  metadata: { resourceVersion?: string; generation?: number; labels?: Record<string, string> };
 }
 
 export class K8sError extends Error {
@@ -12,6 +12,9 @@ export class K8sError extends Error {
     super(message);
   }
 }
+
+/** A write that may have been done, although no clear answer came */
+export class UnclearWriteError extends Error {}
 
 async function check(res: Response): Promise<Response> {
   if (res.ok) return res;
@@ -25,13 +28,36 @@ async function check(res: Response): Promise<Response> {
   throw new K8sError(res.status, `${res.status}: ${message}`);
 }
 
-export async function readResource<T extends Resource>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await check(await fetch(url, { signal }));
-  // Not JSON if it is, for example, a login page
+/** The object in an answer. There is none if it is, for example, a login page. */
+async function objectIn<T extends Resource>(res: Response): Promise<T> {
   const resource = await res.json().catch(() => null);
-  // Without it, a write would replace whatever is there
+  // Without it, a later write would replace whatever is there
   if (!resource?.metadata?.resourceVersion) throw new Error('Unexpected answer from the cluster');
   return resource;
+}
+
+export async function writeResource<T extends Resource>(
+  method: 'POST' | 'PUT',
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  try {
+    return await objectIn<T>(await check(await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    })));
+  } catch (err) {
+    // The dashboard answers 500 when it lost the connection to the cluster
+    if (signal?.aborted || (err instanceof K8sError && err.status < 500)) throw err;
+    throw new UnclearWriteError((err as Error).message);
+  }
+}
+
+export async function readResource<T extends Resource>(url: string, signal?: AbortSignal): Promise<T> {
+  return objectIn<T>(await check(await fetch(url, { signal })));
 }
 
 export async function readIfExists(url: string): Promise<(Resource & { spec?: unknown }) | null> {
@@ -44,12 +70,15 @@ export async function readIfExists(url: string): Promise<(Resource & { spec?: un
 }
 
 export async function createResource(url: string, body: unknown, signal?: AbortSignal): Promise<void> {
-  await check(await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  }));
+  await writeResource('POST', url, body, signal);
+}
+
+/** Deletes an object, or does nothing if there is none */
+export async function deleteResource(url: string, signal?: AbortSignal): Promise<void> {
+  const res = await fetch(url, { method: 'DELETE', signal });
+  if (res.status === 404) return;
+  const answer = await (await check(res)).json().catch(() => null);
+  if (!answer?.kind) throw new Error('Unexpected answer from the cluster');
 }
 
 /**
@@ -61,18 +90,12 @@ export async function replaceResource<T extends Resource>(
   url: string,
   change: (current: T) => T,
   signal?: AbortSignal,
-): Promise<{ before: T; after: T }> {
+): Promise<{ before: T; after: T; saved: T }> {
   for (let attempt = 1; ; attempt++) {
     const before = await readResource<T>(url, signal);
     const after = change(before);
     try {
-      await check(await fetch(url, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(after),
-        signal,
-      }));
-      return { before, after };
+      return { before, after, saved: await writeResource<T>('PUT', url, after, signal) };
     } catch (err) {
       if (!(err instanceof K8sError && err.status === 409) || attempt === MAX_ATTEMPTS) throw err;
     }
@@ -107,17 +130,11 @@ export async function updateSettingsSecret(
   }
 }
 
-/** Names of the Secrets that a Deployment needs, but that are gone. Its pods cannot start then. */
-export async function findMissingSecrets(
-  namespace: string,
-  deployment: Deployment,
-  existing: string[],
-): Promise<string[]> {
-  const known = [...existing, SETTINGS_SECRET_NAME];
-  const names = deployment.spec.template.spec.containers
-    .flatMap((container) => container.envFrom ?? [])
-    .flatMap(({ secretRef }) => (secretRef && !secretRef.optional ? [secretRef.name] : []))
-    .filter((name) => !known.includes(name));
+/** The Secrets among these sources that are needed, but gone. A pod cannot start then. */
+export async function findMissingSecrets(namespace: string, envFrom: EnvFromSource[] = []): Promise<string[]> {
+  // The settings Secret is created when it is missing
+  const names = envFrom.flatMap(({ secretRef }) =>
+    (secretRef && !secretRef.optional && secretRef.name !== SETTINGS_SECRET_NAME ? [secretRef.name] : []));
   const missing: string[] = [];
   for (const name of new Set(names)) {
     const res = await fetch(

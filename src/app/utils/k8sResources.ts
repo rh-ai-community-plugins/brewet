@@ -1,4 +1,4 @@
-import { ContainerConfig, ContainerSettings } from '~/app/types/k8s';
+import { ContainerConfig, ContainerSettings, PvcMount } from '~/app/types/k8s';
 
 export const DEPLOYMENT_NAME = 'brewet-storage-backend';
 export const SETTINGS_SECRET_NAME = 'brewet-storage-backend-settings';
@@ -20,6 +20,24 @@ export function validateMountPath(path: string, existingPaths: string[]): string
   if (existingPaths.includes(path)) return 'Duplicate mount path';
   return null;
 }
+
+/** What is wrong with the mount paths, by PVC. Those in `kept` are in use, so they may be unusual. */
+export function findMountPathErrors(mounts: PvcMount[], kept: PvcMount[] = []): Record<string, string> {
+  const isSame = (a: PvcMount, b: PvcMount) => a.pvc.metadata.name === b.pvc.metadata.name && a.mountPath === b.mountPath;
+  return Object.fromEntries(mounts.flatMap((mount, i): Array<[string, string]> => {
+    const others = mounts.filter((_, j) => j !== i).map(({ mountPath }) => mountPath);
+    if (kept.some((other) => isSame(other, mount)) && !others.includes(mount.mountPath)) return [];
+    const error = validateMountPath(mount.mountPath, others);
+    return error === null ? [] : [[mount.pvc.metadata.name, error]];
+  }));
+}
+
+/**
+ * For Deployments with PVCs: the old pod ends before the new one starts. The default strategy keeps
+ * the old pod until the new one is ready, which never happens if that is on another node and the
+ * PVC can only be used by one (ReadWriteOnce): the old version would then go on running.
+ */
+export const PVC_STRATEGY = { type: 'Recreate' };
 
 /** A name for the volume of a PVC. PVC names can be longer than those of volumes, and have dots. */
 export function volumeName(pvcName: string, taken: string[]): string {
@@ -72,6 +90,7 @@ export function buildDeployment(
     },
     spec: {
       replicas: 1,
+      ...(volumes.length > 0 && { strategy: PVC_STRATEGY }),
       selector: {
         matchLabels: {
           app: DEPLOYMENT_NAME,

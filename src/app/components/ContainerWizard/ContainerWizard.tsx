@@ -28,10 +28,19 @@ import {
   ContainerSettings,
   ContainerUpdate,
   CreateResourceResult,
+  Deployment,
 } from '~/app/types/k8s';
 import { applySettings } from '~/app/utils/applySettings';
-import { findDataConnection, findOtherSecrets, managedMounts } from '~/app/utils/deploymentUpdate';
-import { validateMountPath } from '~/app/utils/k8sResources';
+import {
+  findDataConnection,
+  findOtherSecrets,
+  managedMounts,
+  mayWaitForPvc,
+  startsNewPod,
+  updateDeployment,
+} from '~/app/utils/deploymentUpdate';
+import { findMissingSecrets } from '~/app/utils/k8sApi';
+import { findMountPathErrors } from '~/app/utils/k8sResources';
 import { isValidProxy } from '~/app/utils/proxy';
 import { LoadError } from '~/app/components/LoadError';
 import { DataConnectionStep } from '~/app/components/ContainerWizard/DataConnectionStep';
@@ -71,6 +80,8 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   const [savedSettings, setSavedSettings] = useState<ContainerSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [loadedMounts, setLoadedMounts] = useState<PvcMount[]>([]);
+  const [missingSecrets, setMissingSecrets] = useState<string[]>([]);
   const [unlistedPvcs, setUnlistedPvcs] = useState<PersistentVolumeClaim[]>([]);
   const [edited, setEdited] = useState<ContainerUpdate['edited']>({});
   const [isSaving, setIsSaving] = useState(false);
@@ -99,11 +110,14 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
       mountPath: mount.mountPath,
     }));
     setPvcMounts(mounts);
+    setLoadedMounts(mounts);
     setUnlistedPvcs(mounts.map(({ pvc }) => pvc).filter(
       (pvc, i, all) => !pvcs.includes(pvc) && all.findIndex((p) => p.metadata.name === pvc.metadata.name) === i,
     ));
     setSettings(savedSettings);
     setIsLoaded(true);
+    // Only shown: when saving, they are looked for again
+    findMissingSecrets(containerInfo.namespace, containerInfo.envFrom).then(setMissingSecrets, () => {});
   }, [isLoaded, containerInfo, savedSettings, dcLoading, pvcLoading, dcError, pvcError, dataConnections, dataConnectionNames, pvcs]);
 
   const containerError = containerStatus === 'none'
@@ -142,17 +156,27 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
     setEdited((prev) => ({ ...prev, settings: [...new Set([...(prev.settings ?? []), ...fields])] }));
   };
 
-  const hasMountPathErrors = useMemo(() => {
-    if (pvcMounts.length === 0) return false;
-    return pvcMounts.some((mount, i) => {
-      const otherPaths = pvcMounts.filter((_, j) => j !== i).map((m) => m.mountPath);
-      return validateMountPath(mount.mountPath, otherPaths) !== null;
-    });
-  }, [pvcMounts]);
+  const pathErrors = useMemo(() => findMountPathErrors(pvcMounts, loadedMounts), [pvcMounts, loadedMounts]);
 
   const hasProxyErrors = !isValidProxy(settings.httpProxy) || !isValidProxy(settings.httpsProxy);
+  const problems = [
+    ...Object.entries(pathErrors).map(([name, error]) => `PVC Selection, mount path for ${name}: ${error}`),
+    ...(hasProxyErrors ? ['Configuration: a proxy address is not valid'] : []),
+  ];
 
-  const canSave = !hasMountPathErrors && !hasProxyErrors && !isActioning && !isSaving && isLoaded;
+  const update: ContainerUpdate = { dataConnection: selectedDc, pvcMounts, settings, edited, dataConnectionNames };
+  const deployment = containerInfo?.deployment;
+  let updated: Deployment | undefined;
+  if (isEditMode && isLoaded && deployment?.spec.replicas) {
+    try {
+      updated = updateDeployment(deployment, update, missingSecrets);
+    } catch {
+      // Told when saving
+    }
+  }
+  const willRestart = Boolean(deployment && updated && startsNewPod(deployment, updated));
+
+  const canSave = problems.length === 0 && !isActioning && !isSaving && isLoaded;
 
   const handleSave = useCallback(async () => {
     if (!selectedProject || !canSave) return;
@@ -170,12 +194,20 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
         const results = await updateContainer({ ...config, edited, dataConnectionNames });
         const failure = results.find((r) => !r.success);
         if (failure) {
-          setCreateError(results.some((r) => r.success)
-            ? `The settings were saved, but the storage backend was not updated (${failure.resource}: ${failure.error}). It keeps running as before. Click Save to try again.`
-            : `Nothing was changed (${failure.resource}: ${failure.error}). Click Save to try again.`);
+          const isHalfDone = results.some((r) => r.success);
+          const [known, unclear] = isHalfDone
+            ? ['The settings were saved, but the storage backend was not updated', 'The settings were saved, but it is not known whether the storage backend was updated']
+            : ['Nothing was changed', 'The storage backend was not updated, and it is not known whether the settings were saved'];
+          setCreateError(`${failure.unclear ? unclear : known} (${failure.resource}: ${failure.error}). ${isHalfDone && !failure.unclear ? 'It keeps running as before. ' : ''}Click Save to try again.`);
           return;
         }
-        if (!results.some((r) => r.newPod)) {
+        const restarted = results.find((r) => r.newPod);
+        if (restarted && deployment?.spec.replicas) {
+          setCreateResults(results);
+          setIsDeploying(true);
+          return;
+        }
+        if (!restarted) {
           try {
             await applySettings(selectedProject, settings);
           } catch (err) {
@@ -201,7 +233,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
 
     setCreateResults(results);
     setIsDeploying(true);
-  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, edited, dataConnectionNames, createContainer, updateContainer, onClose]);
+  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, edited, dataConnectionNames, deployment, createContainer, updateContainer, onClose]);
 
   const handleClose = useCallback(() => {
     if (isSaving) return;
@@ -213,24 +245,35 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   }, [isSaving, onClose]);
 
   if (isDeploying) {
-    const isRunning = containerStatus === 'running';
-    const isError = containerStatus === 'error';
+    // The status shown until it is read again is that of the Deployment before it was saved
+    const generation = createResults.find((r) => r.generation)?.generation ?? 0;
+    const isCurrent = !deployment || (deployment.metadata.generation ?? 0) >= generation;
+    const isRunning = isCurrent && containerStatus === 'running';
+    const isError = isCurrent && containerStatus === 'error';
+    const title = isEditMode ? 'Configuration saved' : 'Deploying Brewet';
 
     return (
       <Modal
         variant="large"
         isOpen={true}
         onClose={onClose}
-        aria-label="Deploying Brewet"
+        aria-label={title}
       >
         <ModalHeader
-          title="Deploying Brewet"
+          title={title}
           description={`Project: ${selectedProject ?? ''}`}
         />
         <ModalBody>
           <Stack hasGutter>
+            {isEditMode && (
+              <StackItem>
+                <Content component="p">
+                  The storage backend restarts with the new configuration, and is not available for a moment.
+                </Content>
+              </StackItem>
+            )}
             <StackItem>
-              <Content component="h4">Resources created</Content>
+              <Content component="h4">{isEditMode ? 'Resources saved' : 'Resources created'}</Content>
               <List isPlain>
                 {createResults.map((r) => (
                   <ListItem key={r.resource} icon={<CheckCircleIcon color="var(--pf-t--global--color--status--success--default)" />}>
@@ -301,6 +344,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               selectedConnection={selectedDc}
               onSelect={handleDcSelect}
               otherSecrets={isEditMode ? findOtherSecrets(containerInfo?.envFrom, dataConnectionNames) : []}
+              missingSecrets={missingSecrets}
             />
           </WizardStep>
           <WizardStep
@@ -313,6 +357,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               error={pvcError}
               selectedMounts={pvcMounts}
               onMountsChange={handleMountsChange}
+              pathErrors={pathErrors}
             />
           </WizardStep>
           <WizardStep
@@ -341,6 +386,9 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
                 isEditMode={isEditMode}
                 isCreating={isActioning || isSaving}
                 createError={createError}
+                problems={problems}
+                willRestart={willRestart}
+                mayWait={Boolean(updated && mayWaitForPvc(updated))}
               />
             ) : <Spinner aria-label="Loading configuration" />}
           </WizardStep>

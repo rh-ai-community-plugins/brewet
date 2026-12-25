@@ -18,6 +18,8 @@ interface DataConnectionStepProps {
   onSelect: (dc: DataConnection | null) => void;
   /** Secrets that the storage backend also reads, although they are not Data Connections */
   otherSecrets?: string[];
+  /** Those of them that are gone */
+  missingSecrets?: string[];
 }
 
 export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
@@ -27,7 +29,9 @@ export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
   selectedConnection,
   onSelect,
   otherSecrets = [],
+  missingSecrets = [],
 }) => {
+  const presentSecrets = otherSecrets.filter((name) => !missingSecrets.includes(name));
   if (loading) {
     return <Spinner aria-label="Loading data connections" />;
   }
@@ -76,11 +80,20 @@ export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
           })}
         </FormGroup>
       </StackItem>
-      {otherSecrets.length > 0 && (
+      {missingSecrets.length > 0 && (
         <StackItem>
-          <Alert variant="info" isInline title={`Other Secrets in use: ${otherSecrets.join(', ')}`}>
+          <Alert variant="warning" isInline title={`No longer in this project: ${missingSecrets.join(', ')}`}>
+            The storage backend is set up to read these Secrets or Data Connections, and cannot start
+            without them. Saving removes them from its configuration. If your Data Connection is among
+            them, choose another one.
+          </Alert>
+        </StackItem>
+      )}
+      {presentSecrets.length > 0 && (
+        <StackItem>
+          <Alert variant="info" isInline title={`Other Secrets in use: ${presentSecrets.join(', ')}`}>
             The storage backend also reads these Secrets, which are not Data Connections of this
-            project. Saving keeps them, unless they no longer exist.
+            project. Saving keeps them.
           </Alert>
         </StackItem>
       )}

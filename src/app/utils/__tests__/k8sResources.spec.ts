@@ -1,4 +1,4 @@
-import { buildDeployment, buildService, buildNetworkPolicy, buildSettingsSecret, defaultMountPath, validateMountPath, SETTINGS_SECRET_NAME } from '../k8sResources';
+import { buildDeployment, buildService, buildNetworkPolicy, buildSettingsSecret, defaultMountPath, findMountPathErrors, validateMountPath, SETTINGS_SECRET_NAME } from '../k8sResources';
 import { ContainerConfig } from '~/app/types/k8s';
 
 describe('k8sResources', () => {
@@ -133,6 +133,16 @@ describe('k8sResources', () => {
   describe('defaultMountPath', () => {
     it('should return the default mount path for a PVC', () => {
       expect(defaultMountPath('my-pvc')).toBe('/opt/app-root/src/my-pvc');
+    });
+  });
+
+  describe('findMountPathErrors', () => {
+    it('should check changed paths only, but find any path that is used twice', () => {
+      const mount = (name: string, mountPath: string) => ({ pvc: { metadata: { name, namespace: 'ns' } }, mountPath });
+      const kept = [mount('a', '/a b'), mount('a', '/c')];
+      expect(findMountPathErrors(kept, kept)).toEqual({});
+      expect(findMountPathErrors([mount('a', '/a c'), kept[1]], kept)).toEqual({ a: 'Path contains invalid characters' });
+      expect(findMountPathErrors([mount('a', '/c'), kept[1]], kept)).toEqual({ a: 'Duplicate mount path' });
     });
   });
 

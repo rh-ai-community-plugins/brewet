@@ -94,7 +94,7 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 ![wizard-create.png](img/wizard-create.png)
 
-If the setup fails, what it created is removed again, and the message tells the reason. You can then click **Create** again. Objects that were in the project before are never replaced or deleted: a Secret, Service or NetworkPolicy left by an earlier Brewet setup is used again (values you enter in the wizard are added to that Secret), and the setup stops with a message if an object with the same name does not fit.
+If the setup fails, what it created is removed again, and the message tells the reason. You can then click **Create** again. Objects that were in the project before are never replaced or deleted: a Secret, Service or NetworkPolicy left by an earlier Brewet setup is used again (values you enter in the wizard are added to that Secret), and the setup stops with a message if an object with the same name does not fit. The message has the `oc delete` command for objects that must be removed by hand. Nothing is removed if someone else has set up Brewet in the project in the meantime.
 
 ### Starting and stopping
 
@@ -103,15 +103,26 @@ If the setup fails, what it created is removed again, and the message tells the 
 
 ### Editing configuration
 
-Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration.
+Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration. It also tells if a Secret or Data Connection that the storage backend reads no longer exists; saving removes it from the configuration.
 
-Saving writes the values you changed, and the storage backend image of the installed plugin version. Everything else in the Deployment and in the settings Secret is kept, also what you added by hand: environment variables such as `MAX_FILE_SIZE_GB`, resources, node selectors, tolerations, labels, volumes or sidecar containers. An image that you set by hand is replaced. PVCs that you mounted by hand appear as selected only if their mount path is listed in `LOCAL_STORAGE_PATHS`; the others stay mounted. A stopped Brewet stays stopped.
+Saving writes the values you changed, and the storage backend image of the installed plugin version. Everything else in the Deployment and in the settings Secret is kept, also what you added by hand: environment variables such as `MAX_FILE_SIZE_GB`, resources, node selectors, tolerations, labels, volumes or sidecar containers. An image that you set by hand is replaced. PVCs that you mounted by hand appear as selected only if their mount path is listed in `LOCAL_STORAGE_PATHS`; the others stay mounted. If a PVC is mounted at more than one of these paths, only the first one can be changed here, and deselecting the PVC removes them all. A stopped Brewet stays stopped.
 
-If the current configuration cannot be read, the wizard shows the error and a **Retry** link instead of the form. If saving fails, a message on the last step tells what was saved. Click **Save** again once the cause is solved.
+If the current configuration cannot be read, the wizard shows the error and a **Retry** link instead of the form. If saving restarts the storage backend, the last step warns you: it is not available for a moment, and running transfers stop. If saving fails, a message on the last step tells what was saved. Click **Save** again once the cause is solved.
 
 ### Updating the storage backend
 
 Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. No value has to be entered again. The storage backend restarts with the version that belongs to the plugin (a stopped one, when you start it); running transfers are interrupted, so wait for them to finish first.
+
+If the storage backend mounts PVCs, its old pod ends before the new one starts, because many PVCs can only be used by one node at a time. For this, saving sets the update strategy of the Deployment to `Recreate`, also if it has more than one replica. An update strategy that you chose yourself is kept: if the update then does not end, stop and start Brewet.
+
+Brewet is shown as **Starting** until the new version runs, and as **Error** if it does not start. To check which version runs, list the pods with their images:
+
+```bash
+oc get pods -n <project> -l app=brewet-storage-backend \
+  -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[*].image
+```
+
+There must be only pods with the image of the installed plugin version. If not, see the reason in `oc describe pod -n <project> -l app=brewet-storage-backend`.
 
 ### Deleting Brewet
 

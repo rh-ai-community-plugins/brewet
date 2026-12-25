@@ -58,6 +58,10 @@ export interface CreateResourceResult {
   existed?: boolean;
   /** The saved settings are read by a new pod, so a running one does not need them */
   newPod?: boolean;
+  /** Of the saved Deployment, to tell it from the one read before */
+  generation?: number;
+  /** No clear answer came, so that it may have been written all the same */
+  unclear?: boolean;
 }
 
 /** A form saved for an existing container: only the values marked as edited are written */
@@ -111,12 +115,27 @@ export interface PodSpec {
   [field: string]: unknown;
 }
 
+export interface DeploymentStrategy {
+  type?: string;
+  rollingUpdate?: { maxSurge?: number | string; maxUnavailable?: number | string } | null;
+}
+
 export interface Deployment {
-  metadata: K8sMetadata & { resourceVersion?: string };
+  metadata: K8sMetadata & { resourceVersion?: string; generation?: number };
   spec: {
     replicas?: number;
     paused?: boolean;
+    strategy?: DeploymentStrategy;
     template: { spec: PodSpec; [field: string]: unknown };
+    [field: string]: unknown;
+  };
+  /** Counts of zero are absent */
+  status?: {
+    observedGeneration?: number;
+    replicas?: number;
+    updatedReplicas?: number;
+    readyReplicas?: number;
+    conditions?: Array<{ type: string; status: string; reason?: string }>;
     [field: string]: unknown;
   };
   [field: string]: unknown;

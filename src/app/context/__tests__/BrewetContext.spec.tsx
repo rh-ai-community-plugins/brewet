@@ -407,6 +407,38 @@ describe('BrewetContext', () => {
     });
   });
 
+  it.each([
+    ['starting', 'the cluster has not seen the change', { observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1 }],
+    ['starting', 'only the version before has failed', {
+      observedGeneration: 1, replicas: 2, updatedReplicas: 1, readyReplicas: 1,
+      conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded' }],
+    }],
+    ['starting', 'the old pod is still there', { observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, unavailableReplicas: 1 }],
+    ['error', 'the new pod does not get ready', {
+      observedGeneration: 2, replicas: 2, updatedReplicas: 1, readyReplicas: 1, unavailableReplicas: 1,
+      conditions: [{ type: 'Progressing', status: 'False', reason: 'ProgressDeadlineExceeded' }],
+    }],
+    ['running', 'the new pod is ready', { observedGeneration: 2, replicas: 1, updatedReplicas: 1, readyReplicas: 1 }],
+  ])('should show an update as %s when %s', async (expected, _when, status) => {
+    const deployment = { metadata: { name: 'brewet-storage-backend', namespace: 'ns', generation: 2 }, spec: { replicas: 1 }, status };
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(deployment) });
+    const { result } = renderHook(() => useBrewetContext(), { wrapper });
+    await act(async () => { result.current.setSelectedProject('ns'); });
+    await waitFor(() => expect(result.current.containerStatus).toBe(expected));
+  });
+
+  it('should not give the state of the previous project for that of the new one', async () => {
+    const deployment = { metadata: { name: 'brewet-storage-backend', namespace: 'ns' }, spec: { replicas: 1 }, status: { readyReplicas: 1 } };
+    global.fetch = jest.fn().mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(deployment) })
+      .mockReturnValue(new Promise(() => {}));
+    const { result } = renderHook(() => useBrewetContext(), { wrapper });
+    await act(async () => { result.current.setSelectedProject('ns'); });
+    await waitFor(() => expect(result.current.containerInfo).not.toBeNull());
+    await act(async () => { result.current.setSelectedProject('other'); });
+    expect(result.current.containerInfo).toBeNull();
+    expect(result.current.containerStatus).toBe('loading');
+  });
+
   it('should detect ReplicaFailure and transition to error early', async () => {
     const failedDeployment = {
       metadata: { name: 'brewet-storage-backend', namespace: 'ns' },

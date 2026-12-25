@@ -58,6 +58,23 @@ describe('Set Up Brewet', () => {
     expect(await screen.findByText('Running')).toBeInTheDocument();
   });
 
+  it.each([
+    ['no answer', { status: 502 }],
+    ['a page of the dashboard', { status: 200, body: '<html></html>' }],
+  ])('should create nothing if the BFF gives %s', async (_name, answer) => {
+    for (const path of [one.deployment, one.secret]) cluster.objects.delete(path);
+    open();
+    await screen.findByText('Not Set Up');
+    fireEvent.click(setUpButtons()[0]);
+    for (let i = 0; i < 3; i++) {
+      await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Next' })[0]); });
+    }
+    cluster.intercept = (_method, path) => (path === '/brewet/api/config' ? answer : undefined);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create' })); });
+    expect(screen.getByText(/BFF\): does not answer.*Nothing was created/)).toBeInTheDocument();
+    expect(cluster.writes().filter((write) => write.includes(' /api'))).toEqual([]);
+  });
+
   it('should show a lost connection as a failure', async () => {
     for (const path of [one.deployment, one.secret]) cluster.objects.delete(path);
     open();

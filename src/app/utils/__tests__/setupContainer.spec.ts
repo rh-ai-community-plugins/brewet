@@ -74,7 +74,7 @@ describe('setUpContainer', () => {
   ])('should stop before any change because of %s', async (_name, add) => {
     add();
     const before = new Map(cluster.objects);
-    expect(errors(await setUp())).toMatch(/already exists in this project, but cannot be used/);
+    expect(errors(await setUp())).toMatch(/already exists in this project, but does not fit.*oc delete (secret|service|networkpolicy) brewet-storage-backend.* -n ns/);
     expect(cluster.writes()).toEqual([]);
     expect(cluster.objects).toEqual(before);
   });
@@ -129,10 +129,38 @@ describe('setUpContainer', () => {
       ((method === 'POST' && requested.endsWith('/deployments')) || (method === 'DELETE' && requested === path.secret) ? refused : undefined);
     const message = errors(await setUp());
     expect(message).toMatch(/Deployment: 403: refused/);
-    expect(message).toMatch(/Secret: It was created, but could not be removed again/);
+    expect(message).toMatch(/Secret: created before, and not removed again.*oc delete secret brewet-storage-backend-settings -n ns/);
+    expect(message).not.toMatch(/was removed again/);
     expect(existing()).toEqual([path.secret]);
     cluster.intercept = () => undefined;
     expect(errors(await setUp())).toBe('');
+  });
+
+  it('should not remove anything if a Deployment exists by then, or if that is not known', async () => {
+    for (const isKnown of [true, false]) {
+      cluster.objects.clear();
+      cluster.intercept = (method, requested) => {
+        if (method !== 'POST' || !requested.endsWith('/networkpolicies')) return undefined;
+        cluster.add(path.deployment, { metadata: {} });
+        cluster.intercept = (_method, other) => (!isKnown && other === path.deployment ? refused : undefined);
+        return refused;
+      };
+      expect(errors(await setUp())).toMatch(isKnown ? /Someone else.*nothing was removed/ : /Secret, Service: created before, and left in place/);
+      expect(existing()).toEqual([path.secret, path.service, path.deployment]);
+    }
+  });
+
+  it('should not take a login page for a created object, and tell what may be left', async () => {
+    cluster.intercept = (method, requested) => {
+      if (method === 'POST' && requested.endsWith('/services')) return refused;
+      if (method !== 'POST' || !requested.endsWith('/secrets')) return undefined;
+      cluster.add(path.secret, buildSettingsSecret('ns'));
+      return { status: 200, body: '<html>Log in</html>' };
+    };
+    expect(errors(await setUp())).toMatch(/Secret: created before, and not removed again/);
+    cluster.objects.clear();
+    cluster.intercept = (method) => (method === 'POST' ? { status: 200, body: '<html>Log in</html>' } : undefined);
+    expect(errors(await setUp())).toMatch(/Secret: Unexpected answer.*Nothing was created/);
   });
 
   it('should leave the objects to someone who sets up Brewet at the same time', async () => {

@@ -1,6 +1,6 @@
 import type { ContainerUpdate, Deployment, PvcMount } from '~/app/types/k8s';
 import { buildDeployment } from '../k8sResources';
-import { startsNewPod, updateDeployment } from '../deploymentUpdate';
+import { isRolledOut, mayWaitForPvc, startsNewPod, updateDeployment } from '../deploymentUpdate';
 
 const mount = (name: string, mountPath: string): PvcMount => ({ pvc: { metadata: { name, namespace: 'ns' } }, mountPath });
 const dc = (name: string) => ({ metadata: { name, namespace: 'ns' } });
@@ -76,6 +76,50 @@ describe('updateDeployment', () => {
     expect(container(added).volumeMounts).toEqual([{ name: 'pvc-a', mountPath: '/b' }]);
   });
 
+  it('should keep the volume of an init container, and not use one that is read-only', () => {
+    const deployment = built([mount('a', '/a')]);
+    const pod = deployment.spec.template.spec;
+    pod.initContainers = [{ name: 'init', volumeMounts: [{ name: 'pvc-a', mountPath: '/x' }] }];
+    const removed = update(deployment, { edited: { pvcs: ['a'] } });
+    expect(removed.spec.template.spec.volumes).toEqual(pod.volumes);
+
+    removed.spec.template.spec.volumes![0].persistentVolumeClaim!.readOnly = true;
+    const added = update(removed, { pvcMounts: [mount('a', '/a')], edited: { pvcs: ['a'] } });
+    expect(added.spec.template.spec.volumes).toEqual([
+      { name: 'pvc-a', persistentVolumeClaim: { claimName: 'a', readOnly: true } },
+      { name: 'pvc-a-2', persistentVolumeClaim: { claimName: 'a' } },
+    ]);
+    expect(container(added).volumeMounts).toEqual([{ name: 'pvc-a-2', mountPath: '/a' }]);
+  });
+
+  it('should remove the further paths of a PVC that was deselected and selected again', () => {
+    const deployment = built([mount('a', '/a'), mount('b', '/b')]);
+    container(deployment).volumeMounts!.push({ name: 'pvc-a', mountPath: '/c' });
+    container(deployment).env![0].value = '/a,/b,/c';
+    const result = container(update(deployment, { pvcMounts: [mount('a', '/a'), mount('b', '/b')], edited: { pvcs: ['a'] } }));
+    expect(result.volumeMounts).toEqual([{ name: 'pvc-a', mountPath: '/a' }, { name: 'pvc-b', mountPath: '/b' }]);
+    expect(result.env![0].value).toBe('/a,/b');
+  });
+
+  it('should replace the default strategy only, and only with PVCs', () => {
+    const strategy = (given: Deployment['spec']['strategy'], mounts = [mount('a', '/a')]) => {
+      const deployment = built(mounts);
+      deployment.spec.strategy = given;
+      return update(deployment, {}).spec.strategy;
+    };
+    const recreate = { type: 'Recreate' };
+    const standard = { type: 'RollingUpdate', rollingUpdate: { maxSurge: '25%', maxUnavailable: '25%' } };
+    expect(built([mount('a', '/a')]).spec.strategy).toEqual(recreate);
+    expect(built([]).spec.strategy).toBeUndefined();
+    for (const given of [undefined, {}, { type: 'RollingUpdate' }, standard, recreate]) {
+      expect(strategy(given)).toEqual(recreate);
+    }
+    expect(strategy(standard, [])).toEqual(standard);
+    for (const rollingUpdate of [{ maxSurge: 0, maxUnavailable: 1 }, { maxSurge: '25%', maxUnavailable: 0 }, { maxSurge: 1, maxUnavailable: '25%' }]) {
+      expect(strategy({ type: 'RollingUpdate', rollingUpdate })).toEqual({ type: 'RollingUpdate', rollingUpdate });
+    }
+  });
+
   it('should not mount a PVC twice at the same path', () => {
     const deployment = built([mount('a', '/a')]);
     container(deployment).env = [];
@@ -113,5 +157,31 @@ describe('startsNewPod', () => {
     expect(startsNewPod(before, after)).toBe(true);
     expect(startsNewPod(before, { ...after, spec: { ...after.spec, paused: true } })).toBe(false);
     expect(startsNewPod(before, { ...before, spec: { ...before.spec, replicas: 0 } })).toBe(true);
+    // An unfinished rollout goes on
+    const unfinished = { ...before, status: { replicas: 2, updatedReplicas: 1 } };
+    expect(startsNewPod(unfinished, unfinished)).toBe(true);
+  });
+});
+
+describe('isRolledOut', () => {
+  it('should be true only when all pods are of the current version', () => {
+    const state = (status: Deployment['status'], paused = false) =>
+      isRolledOut({ ...built([]), metadata: { name: 'x', namespace: 'ns', generation: 3 }, spec: { ...built([]).spec, paused }, status });
+    expect(state({ observedGeneration: 3, replicas: 1, updatedReplicas: 1 })).toBe(true);
+    expect(state({ observedGeneration: 2, replicas: 1, updatedReplicas: 1 })).toBe(false);
+    expect(state({ observedGeneration: 3, replicas: 2, updatedReplicas: 1 })).toBe(false);
+    expect(state({ observedGeneration: 3, replicas: 1 })).toBe(false);
+    expect(state({ observedGeneration: 3, replicas: 1 }, true)).toBe(true);
+  });
+});
+
+describe('mayWaitForPvc', () => {
+  it('should be true if a second pod is started while the first one has the PVC', () => {
+    const wait = (strategy: Deployment['spec']['strategy'], mounts = [mount('a', '/a')]) =>
+      mayWaitForPvc({ ...built(mounts), spec: { ...built(mounts).spec, strategy } });
+    expect(wait({ type: 'RollingUpdate', rollingUpdate: { maxSurge: 1 } })).toBe(true);
+    expect(wait({ type: 'RollingUpdate', rollingUpdate: { maxSurge: '0%' } })).toBe(false);
+    expect(wait({ type: 'Recreate' })).toBe(false);
+    expect(wait({ type: 'RollingUpdate' }, [])).toBe(false);
   });
 });

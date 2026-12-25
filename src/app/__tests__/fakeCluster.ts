@@ -55,6 +55,7 @@ export class FakeCluster {
     const answer = await this.intercept(method, path);
     if (answer) return answer;
 
+    if (path === '/brewet/api/config') return { status: 200, body: { bffNamespace: 'bff' } };
     if (path.startsWith('/brewet/api/')) {
       if (method === 'PUT') this.backend[path.replace('/brewet/api/', '')] = body;
       return { status: 200, body: { settings: {} } };
@@ -82,7 +83,14 @@ export class FakeCluster {
       if (resourceVersion && resourceVersion !== current.metadata.resourceVersion) {
         return failure(409, 'the object has been modified');
       }
-      this.objects.set(path, this.stored(body));
+      const saved = this.stored(body);
+      const { generation } = current.metadata;
+      if (generation) {
+        const isSame = JSON.stringify(saved.spec) === JSON.stringify(current.spec);
+        saved.metadata.generation = isSame ? generation : generation + 1;
+        saved.status = clone(current.status);
+      }
+      this.objects.set(path, saved);
       return { status: 200, body: this.get(path) };
     }
     if (method === 'DELETE') {
@@ -158,6 +166,7 @@ export function addProject(cluster: FakeCluster, ns: string) {
       labels: { app: 'brewet-storage-backend', team: 'ml' },
       annotations: { 'deployment.kubernetes.io/revision': '3', note: 'keep' },
       managedFields: [{ manager: 'kubectl' }],
+      generation: 4,
     },
     spec: {
       replicas: 1,
@@ -206,6 +215,6 @@ export function addProject(cluster: FakeCluster, ns: string) {
         },
       },
     },
-    status: { readyReplicas: 1, observedGeneration: 4 },
+    status: { replicas: 1, updatedReplicas: 1, readyReplicas: 1, observedGeneration: 4 },
   });
 }

@@ -11,7 +11,7 @@ import {
 } from '@patternfly/react-core';
 import { Table, Thead, Tr, Th, Tbody, Td } from '@patternfly/react-table';
 import { PersistentVolumeClaim, PvcMount } from '~/app/types/k8s';
-import { defaultMountPath, validateMountPath } from '~/app/utils/k8sResources';
+import { defaultMountPath } from '~/app/utils/k8sResources';
 
 interface PvcSelectionStepProps {
   pvcs: PersistentVolumeClaim[];
@@ -19,6 +19,8 @@ interface PvcSelectionStepProps {
   error: string | null;
   selectedMounts: PvcMount[];
   onMountsChange: (mounts: PvcMount[]) => void;
+  /** By name of the PVC */
+  pathErrors: Record<string, string>;
 }
 
 export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
@@ -27,6 +29,7 @@ export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
   error,
   selectedMounts,
   onMountsChange,
+  pathErrors,
 }) => {
   if (loading) {
     return <Spinner aria-label="Loading PVCs" />;
@@ -39,13 +42,9 @@ export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
   const isSelected = (pvc: PersistentVolumeClaim) =>
     selectedMounts.some((m) => m.pvc.metadata.name === pvc.metadata.name);
 
-  const getMountPath = (pvc: PersistentVolumeClaim) => {
-    const mount = selectedMounts.find((m) => m.pvc.metadata.name === pvc.metadata.name);
-    return mount?.mountPath ?? defaultMountPath(pvc.metadata.name);
-  };
-
-  const getOtherMountPaths = (pvcName: string) =>
-    selectedMounts.filter((m) => m.pvc.metadata.name !== pvcName).map((m) => m.mountPath);
+  // More than one only if the Deployment was edited by hand
+  const getMountPaths = (pvc: PersistentVolumeClaim) =>
+    selectedMounts.filter((m) => m.pvc.metadata.name === pvc.metadata.name).map((m) => m.mountPath);
 
   const togglePvc = (pvc: PersistentVolumeClaim) => {
     if (isSelected(pvc)) {
@@ -56,11 +55,8 @@ export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
   };
 
   const updateMountPath = (pvcName: string, mountPath: string) => {
-    onMountsChange(
-      selectedMounts.map((m) =>
-        m.pvc.metadata.name === pvcName ? { ...m, mountPath } : m,
-      ),
-    );
+    const first = selectedMounts.findIndex((m) => m.pvc.metadata.name === pvcName);
+    onMountsChange(selectedMounts.map((m, i) => (i === first ? { ...m, mountPath } : m)));
   };
 
   return (
@@ -91,10 +87,8 @@ export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
             <Tbody>
               {pvcs.map((pvc, index) => {
                 const selected = isSelected(pvc);
-                const mountPath = getMountPath(pvc);
-                const pathError = selected
-                  ? validateMountPath(mountPath, getOtherMountPaths(pvc.metadata.name))
-                  : null;
+                const [mountPath, ...otherPaths] = getMountPaths(pvc);
+                const pathError = pathErrors[pvc.metadata.name];
                 return (
                   <Tr key={pvc.metadata.name}>
                     <Td
@@ -121,6 +115,13 @@ export const PvcSelectionStep: React.FC<PvcSelectionStepProps> = ({
                           {pathError && (
                             <HelperText>
                               <HelperTextItem variant="error">{pathError}</HelperTextItem>
+                            </HelperText>
+                          )}
+                          {otherPaths.length > 0 && (
+                            <HelperText>
+                              <HelperTextItem>
+                                Also mounted at {otherPaths.join(', ')}, which stays as it is. Deselecting the PVC removes all its paths.
+                              </HelperTextItem>
                             </HelperText>
                           )}
                         </>
