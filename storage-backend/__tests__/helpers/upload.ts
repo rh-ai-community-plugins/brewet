@@ -22,6 +22,8 @@ export interface UploadOptions {
   contentLength?: number;
   /** Leave out the end of the multipart body */
   unterminated?: boolean;
+  /** Do not send this many bytes of the end, though they are announced */
+  withheld?: number;
   /** Ask the server to close the connection after its answer, as the BFF does */
   close?: boolean;
 }
@@ -34,7 +36,7 @@ export function startUpload(
   port: number,
   url: string,
   content: Buffer,
-  { chunked, contentLength, unterminated, close = true }: UploadOptions = {},
+  { chunked, contentLength, unterminated, withheld = 0, close = true }: UploadOptions = {},
 ): { socket: net.Socket; response: Promise<{ status: number; body: any }> } {
   const body = Buffer.concat([
     Buffer.from(
@@ -73,7 +75,7 @@ export function startUpload(
         socket.write('\r\n');
       }
     }
-    socket.write(chunked ? '0\r\n\r\n' : body, () => {
+    socket.write(chunked ? '0\r\n\r\n' : body.subarray(0, body.length - withheld), () => {
       socket.on('data', (data) => {
         received.push(data);
         if (!close) finish();

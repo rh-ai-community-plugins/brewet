@@ -18,7 +18,7 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import { getS3Config } from '../../../utils/config';
-import { validatePath as resolveLocalPath } from '../../../utils/localStorage';
+import { isUploadTempFile, validatePath as resolveLocalPath } from '../../../utils/localStorage';
 import { setupSSE, sendSSEEvent, setupKeepAlive } from '../../../utils/sse';
 import {
   createProgressTransform,
@@ -231,7 +231,7 @@ async function listLocalDirectoryRecursive(
 
       if (entry.isDirectory()) {
         await recurse(childRelative);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && !isUploadTempFile(entry.name)) {
         if (results.length >= MAX_EXPANDED_FILES) {
           throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }

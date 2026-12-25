@@ -58,12 +58,15 @@ const UPLOAD_STALE_MS = 60 * 60 * 1000;
 export const uploadTempPath = (filePath: string): string =>
   path.join(path.dirname(filePath), `.brewet-upload-${randomUUID()}.tmp`);
 
+/** Whether a name is that of an upload in progress, or of one that a crash left behind */
+export const isUploadTempFile = (name: string): boolean => UPLOAD_TEMP_NAME.test(name);
+
 /**
  * Whether a file is an upload in progress, which listings leave out. One that nothing has written
  * to for an hour was left behind by a crash: it is listed, so that the user can delete it.
  */
 const isUploadInProgress = (name: string, modified: Date): boolean =>
-  UPLOAD_TEMP_NAME.test(name) && Date.now() - modified.getTime() < UPLOAD_STALE_MS;
+  isUploadTempFile(name) && Date.now() - modified.getTime() < UPLOAD_STALE_MS;
 
 /**
  * Gives a completely written temporary file its final name, never replacing what is there.

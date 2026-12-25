@@ -201,6 +201,34 @@ describe('an upload that does not arrive completely', () => {
     await waitFor(() => fs.readdirSync(dir).length === 0);
   });
 
+  it.each([1, 4])(
+    'leaves nothing behind when the client goes away %i bytes before the end and the disk is slow',
+    async (withheld) => {
+      // Holds back the first write, so that the end of the file waits in the parser
+      let openGate = () => undefined as void;
+      const gate = new Promise<void>((resolve) => (openGate = resolve));
+      let output!: fs.WriteStream;
+      const { createWriteStream } = jest.requireActual<typeof fs>('fs');
+      jest.spyOn(fs, 'createWriteStream').mockImplementation((file, options) => {
+        const write = (...args: Parameters<typeof fs.write>) =>
+          void gate.then(() => fs.write(...args));
+        const slowFs = { open: fs.open, close: fs.close, write };
+        output = createWriteStream(file, { ...(options as object), highWaterMark: 1, fs: slowFs });
+        return output;
+      });
+      const { socket } = start('cut.bin', randomBytes(100_000), { withheld });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(fs.readdirSync(dir)).toHaveLength(1);
+
+      socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      openGate();
+
+      await waitFor(() => fs.readdirSync(dir).length === 0);
+      expect(output.closed).toBe(true);
+    },
+  );
+
   it.each([
     ['short', 10],
     ['long', MiB + 1],

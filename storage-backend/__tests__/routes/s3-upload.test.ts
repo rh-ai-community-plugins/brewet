@@ -1,5 +1,5 @@
 /** Uploads, transfers and imports to a real HTTP server that acts as S3 and keeps the contents. */
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -128,6 +128,22 @@ describe('an upload that does not arrive completely', () => {
     expect(s3.objects.size).toBe(0);
   });
 
+  it.each([0, 5, 20, 100])(
+    'is stored whole or not at all when the client goes away 3 bytes before the end, after %i ms',
+    async (delay) => {
+      const content = randomBytes(11 * MiB);
+      const { socket } = start(content, { withheld: 3 });
+      await waitFor(() => s3.calls.includes('create'));
+      await new Promise((resolve) => setTimeout(resolve, delay));
+
+      socket.destroy();
+
+      await waitFor(() => s3.calls.includes('abort') || s3.objects.size > 0);
+      expect(s3.unfinished.size).toBe(0);
+      expect([undefined, checksum(content)]).toContain(stored('big.bin'));
+    },
+  );
+
   it.each([
     ['short', 10],
     ['long', 11 * MiB],
@@ -163,6 +179,29 @@ it.each([true, false])(
   },
 );
 
+it('does not take an upload in progress along with its folder', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'brewet-folder-test-')));
+  updateLocalStoragePaths([root]);
+  const temporary = path.join(root, 'folder', `.brewet-upload-${randomUUID()}.tmp`);
+  fs.mkdirSync(path.join(root, 'folder'));
+  fs.writeFileSync(temporary, 'partial');
+  fs.writeFileSync(path.join(root, 'folder', 'whole.txt'), 'whole');
+  const payload = {
+    source: 'local:local-0',
+    destination: 's3:bucket',
+    items: [{ path: 'folder', type: 'directory' }],
+    deleteSource: true,
+  };
+
+  const response = await app.inject({ method: 'POST', url: '/api/transfer', payload });
+  await waitFor(() => !fs.existsSync(path.join(root, 'folder', 'whole.txt')));
+
+  expect(response.json().fileCount).toBe(1);
+  expect([...s3.objects.keys()]).toEqual(['bucket/folder/whole.txt']);
+  expect(fs.readFileSync(temporary, 'utf8')).toBe('partial');
+  fs.rmSync(root, { recursive: true });
+});
+
 describe('part size', () => {
   let root: string;
 
@@ -180,6 +219,16 @@ describe('part size', () => {
     socket.destroy();
 
     expect(s3.partSizes[0]).toBe(PART_SIZE_FOR_100_GIB);
+    await waitFor(() => s3.unfinished.size === 0);
+  });
+
+  it('of an upload announced larger than the maximum size allows for no more than that', async () => {
+    setLimit(60 * GiB);
+    const { socket } = start(randomBytes(12 * MiB), { contentLength: 100 * GiB, unterminated: true });
+    await waitFor(() => s3.partSizes.length > 0);
+    socket.destroy();
+
+    expect(s3.partSizes[0]).toBe(Math.ceil((60 * GiB) / 10_000));
     await waitFor(() => s3.unfinished.size === 0);
   });
 

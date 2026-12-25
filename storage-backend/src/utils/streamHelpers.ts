@@ -36,20 +36,29 @@ export function createProgressTransform(
  * On its own, @fastify/multipart ends a file normally at the size limit and only sets a flag
  * (without a limit it uses Fastify's body limit, 1 MiB). It also reports a body that stops too
  * early as an error event on the file, possibly before `req.file()` returns, when nobody can be
- * listening yet. So the listeners are added as soon as the parser announces the file.
+ * listening yet. So the listeners are added as soon as the parser announces the file. When the
+ * client goes away it destroys the file without an error, for which `pipeline` can wait for ever
+ * if only the end of the closing boundary is missing.
  */
-export function receiveFile(
+export async function receiveFile(
   req: FastifyRequest,
   maxBytes: number,
   tooLarge: () => Error,
 ): Promise<MultipartFile | undefined> {
   const { raw } = req;
+  const aborted = () => new Error('The client closed the connection');
+  // Nothing would ever arrive from it
+  if (raw.aborted) throw aborted();
   const { pipe } = raw;
   raw.pipe = (parser, options) => {
     raw.pipe = pipe;
     parser.on('file', (_fieldname: string, file: Readable) => {
       file.on('error', (err) => file.destroy(err));
       file.once('limit', () => file.destroy(tooLarge()));
+      const abort = () => file.destroy(aborted());
+      if (raw.aborted) abort();
+      raw.once('aborted', abort);
+      file.once('close', () => raw.off('aborted', abort));
     });
     return pipe.call(raw, parser, options) as typeof parser;
   };

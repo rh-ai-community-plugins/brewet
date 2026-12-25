@@ -148,7 +148,7 @@ Each file shows its upload status:
 - **Error** — Upload failed; the reason is shown below the file, and the other files are still uploaded
 - **Cancelled** — Upload was cancelled by the user
 
-A file is stored completely or not at all. The maximum file size is 20 GB for both S3 and PVC locations, unless the storage backend runs with another value (in whole GB) in its `MAX_FILE_SIZE_GB` environment variable. An upload to a PVC never replaces a file that already has the same name.
+A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
 
 While a file is being uploaded to a PVC, it is kept in the destination folder under a hidden name (`.brewet-upload-<id>.tmp`). If the storage backend is stopped at that moment, this file stays there. It appears in the file listing after an hour and can be deleted.
 
