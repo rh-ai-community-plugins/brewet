@@ -36,6 +36,8 @@ export interface ContainerSettings {
   hfToken?: string;
   httpProxy?: string;
   httpsProxy?: string;
+  /** Absent if never set, which leaves the NO_PROXY of the container alone */
+  noProxy?: string;
   maxConcurrentTransfers?: number;
   maxFilesPerPage?: number;
   allowedFileExtensions?: string;

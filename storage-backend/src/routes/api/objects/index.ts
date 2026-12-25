@@ -14,8 +14,6 @@ import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
-import { HttpProxyAgent } from 'http-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
 import { base64Decode, decodeName } from '../../../utils/encoding';
 import {
   formatFileSize,
@@ -24,6 +22,7 @@ import {
   getHFConfig,
   getProxyConfig,
 } from '../../../utils/config';
+import { isInvalidProxyError, proxyAgentFor } from '../../../utils/proxy';
 import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
@@ -42,6 +41,7 @@ import {
   uploadWithCleanup,
 } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
+import { destinationKey, noteWrite, withPaths } from '../../../utils/transferPaths';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
@@ -603,7 +603,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         if (data.file.truncated) {
           return reply.code(413).send({ error: 'Payload Too Large', message: tooLargeMessage });
         }
-        if (e instanceof S3ServiceException) {
+        if (e instanceof S3ServiceException || isInvalidProxyError(e)) {
           return handleS3Error(e, reply);
         }
         const err = e as Error;
@@ -694,7 +694,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
 
     const token = body.hfToken || getHFConfig();
-    const { httpProxy, httpsProxy } = getProxyConfig();
+    const proxies = getProxyConfig();
 
     const BLOCKED_HOSTNAMES = [
       'localhost', '127.0.0.1', '::1', '0.0.0.0',
@@ -746,15 +746,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           ...(includeAuth && token ? { Authorization: `Bearer ${token}` } : {}),
         },
       };
-      if (isHttps && httpsProxy) {
-        try { options.agent = new HttpsProxyAgent(httpsProxy); } catch (e) {
-          console.warn('Failed to create HTTPS proxy agent for %s: %s', httpsProxy, (e as Error).message);
-        }
-      } else if (!isHttps && httpProxy) {
-        try { options.agent = new HttpProxyAgent(httpProxy); } catch (e) {
-          console.warn('Failed to create HTTP proxy agent for %s: %s', httpProxy, (e as Error).message);
-        }
-      }
+      // Decided per request, as redirects change the host
+      options.agent = proxyAgentFor(url, proxies);
       return isHttps
         ? https.request(options, callback)
         : http.request(options, callback);
@@ -911,15 +904,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           const progressTransform = createProgressTransform(onProgress);
           const passThrough = new PassThrough();
 
-          const cleanup = () => {
-            stream.destroy();
-            progressTransform.destroy();
-            passThrough.destroy();
-          };
-
-          signal.addEventListener('abort', cleanup, { once: true });
-
-          const pipelinePromise = pipeline(stream, progressTransform, passThrough);
+          const pipelinePromise = pipeline(stream, progressTransform, passThrough, { signal });
           const upload = new Upload({
             client: s3Client,
             ...multipartSettings(contentLength),
@@ -931,14 +916,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
             },
           });
 
-          try {
-            await Promise.all([
-              pipelinePromise,
-              uploadWithCleanup(upload, (uploaded) => { file.uploadLoaded = uploaded; }),
-            ]);
-          } finally {
-            signal.removeEventListener('abort', cleanup);
-          }
+          await Promise.all([
+            pipelinePromise,
+            uploadWithCleanup(upload, (uploaded) => { file.uploadLoaded = uploaded; }),
+          ]);
         } else {
           const destRelative = body.localPath
             ? path.join(body.localPath, file.destinationPath)
@@ -949,21 +930,11 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           const progressTransform = createProgressTransform(onProgress);
           const writeStream = createWriteStream(destAbsolute);
 
-          const cleanup = () => {
-            stream.destroy();
-            progressTransform.destroy();
-            writeStream.destroy();
-          };
-
-          signal.addEventListener('abort', cleanup, { once: true });
-
           try {
-            await pipeline(stream, progressTransform, writeStream);
+            await pipeline(stream, progressTransform, writeStream, { signal });
           } catch (err: unknown) {
             await fsPromises.unlink(destAbsolute).catch(() => {});
             throw err;
-          } finally {
-            signal.removeEventListener('abort', cleanup);
           }
         }
       };
@@ -972,7 +943,21 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         ? { type: 's3', locationId: body.bucketName!, basePath: '' }
         : { type: 'local', locationId: body.localLocationId!, basePath: body.localPath || '' };
 
-      const jobId = transferQueue.queueJob('huggingface', files, executor, destination);
+      // Not while a transfer is moving a file away from, or to, the same path
+      const lockedExecutor: typeof executor = async (file, signal, onProgress) => {
+        const key = await destinationKey({
+          type: destination.type,
+          locationId: destination.locationId,
+          path: path.posix.join(destination.basePath, file.destinationPath),
+        });
+        await withPaths([key], async () => {
+          if (signal.aborted) throw new Error('Cancelled');
+          noteWrite(key, file);
+          await executor(file, signal, onProgress);
+        });
+      };
+
+      const jobId = transferQueue.queueJob('huggingface', files, lockedExecutor, destination);
 
       return reply.send({
         jobId,

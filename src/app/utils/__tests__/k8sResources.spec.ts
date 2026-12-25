@@ -200,5 +200,11 @@ describe('k8sResources', () => {
         BLOCKED_FILE_EXTENSIONS: '.exe,.dll',
       });
     });
+
+    it('should hold NO_PROXY once set, even if emptied, and leave it out before', () => {
+      expect(buildSettingsSecret('test-ns', { noProxy: '.example.com' }).stringData.NO_PROXY).toBe('.example.com');
+      expect(buildSettingsSecret('test-ns', { noProxy: '' }).stringData.NO_PROXY).toBe('');
+      expect('NO_PROXY' in buildSettingsSecret('test-ns', { httpProxy: 'http://p:1' }).stringData).toBe(false);
+    });
   });
 });

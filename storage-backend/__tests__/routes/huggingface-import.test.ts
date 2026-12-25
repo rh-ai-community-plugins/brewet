@@ -1,7 +1,10 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import { mockClient } from 'aws-sdk-client-mock';
 import { S3Client } from '@aws-sdk/client-s3';
+import fs from 'fs';
 import https from 'https';
+import os from 'os';
+import path from 'path';
 import { EventEmitter } from 'events';
 import objectRoutes from '../../src/routes/api/objects/index';
 
@@ -504,8 +507,11 @@ describe('POST /api/objects/huggingface-import', () => {
     let validatePathSpy: jest.SpyInstance | undefined;
     let mkdirSpy: jest.SpyInstance | undefined;
     let unlinkSpy: jest.SpyInstance | undefined;
+    let destDir: string | undefined;
 
     afterEach(() => {
+      if (destDir) fs.rmSync(destDir, { recursive: true, force: true });
+      destDir = undefined;
       httpsRequestSpy3?.mockRestore();
       queueJobSpy3?.mockRestore();
       validatePathSpy?.mockRestore();
@@ -585,7 +591,8 @@ describe('POST /api/objects/huggingface-import', () => {
       expect(capturedFiles).toHaveLength(1);
 
       // Set up fs mocks for the executor invocation
-      const mockDestPath = `/tmp/test-storage/hf-partial-${Date.now()}.bin`;
+      destDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brewet-hf-partial-'));
+      const mockDestPath = path.join(destDir, 'model.bin');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       validatePathSpy = jest.spyOn(require('../../src/utils/localStorage'), 'validatePath')
         .mockResolvedValue(mockDestPath);

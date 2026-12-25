@@ -1,8 +1,9 @@
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StorageBrowser from '../StorageBrowser/StorageBrowser';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { storageService } from '~/app/services/storageService';
+import { transferEmitter } from '~/app/utils/emitter';
 import type { StorageLocation, FileListResponse } from '~/app/types/storage';
 
 jest.mock('~/app/context/BrewetContext');
@@ -761,6 +762,21 @@ describe('StorageBrowser', () => {
   describe('Transfer', () => {
     beforeEach(() => {
       capturedTransferSelectedFiles = null;
+    });
+
+    it('should no longer list or select files that a cancelled move took away', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      render(<StorageBrowser />);
+      expect(await screen.findByText('readme.txt')).toBeInTheDocument();
+      await userEvent.click(screen.getAllByRole('checkbox')[0]);
+      expect(await screen.findByText(/3 items selected/)).toBeInTheDocument();
+
+      mockStorageService.listFiles.mockResolvedValue({ ...mockFileResponse, files: mockFileResponse.files.slice(2) });
+      act(() => transferEmitter.emit('transfer:cancelled', { jobId: 'j' }));
+
+      await waitFor(() => expect(screen.queryByText('readme.txt')).not.toBeInTheDocument());
+      expect(screen.getByText('data.csv')).toBeInTheDocument();
+      expect(screen.queryByText(/items? selected/)).not.toBeInTheDocument();
     });
 
     it('should pass all selected files to TransferModal even when search hides some', async () => {

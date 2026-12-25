@@ -11,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-/** Errors of the storage backend have a message. Those of the BFF, or of a proxy, do not. */
+/** Errors of the storage backend have a message. Those of the BFF do not. */
 function isFromStorageBackend(body: string): boolean {
   try {
     return typeof JSON.parse(body).message === 'string';
