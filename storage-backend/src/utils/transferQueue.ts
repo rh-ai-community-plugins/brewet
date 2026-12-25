@@ -1,7 +1,8 @@
 import { EventEmitter } from 'events';
 import pLimit from 'p-limit';
 import { getMaxConcurrentTransfers } from './config';
-import { forgetWrites, PathsBusy } from './transferPaths';
+import { PathsBusy } from './transferPaths';
+import { forgetWrites } from './transferWrites';
 
 export type TransferStatus = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled';
 export type TransferFileStatus = 'pending' | 'active' | 'completed' | 'failed' | 'cancelled';
@@ -23,10 +24,11 @@ export interface TransferFileJob {
    */
   sourceRemoval?: 'started' | 'done' | 'failed';
   /**
-   * Set when cleanup must leave the destination alone: another job moved a file there ('keep'), or
-   * there is nothing of this job (any more) to delete ('done')
+   * What this file did at the destination: 'skipped' because the name was taken, 'replaced' the
+   * file that was there, or 'added' one (also when that is uncertain). Unset if it left nothing
+   * there, or cleanup removed it.
    */
-  cleanup?: 'keep' | 'done';
+  result?: 'skipped' | 'replaced' | 'added';
 }
 
 export interface TransferProgress {
@@ -42,7 +44,10 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
-  /** Tells the dialog that cleanup never deletes a moved file. Older versions do not send it. */
+  /**
+   * Tells the dialog that cleanup deletes neither a moved file nor one that was there before. Older
+   * versions do not send it.
+   */
   cleanupKeepsMovedFiles: true;
 }
 
@@ -195,6 +200,7 @@ export class TransferQueue extends EventEmitter {
     const hasFailures = job.files.some((f) => f.status === 'failed');
     job.status = hasFailures ? 'failed' : 'completed';
     job.completedAt = Date.now();
+    if (!hasFailures) forgetWrites(job.files); // Never cleaned up
 
     this.emitProgress(job.id, true);
     this.lastEmitTime.delete(job.id);

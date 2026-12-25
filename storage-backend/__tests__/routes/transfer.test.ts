@@ -62,6 +62,16 @@ beforeEach(() => {
   s3Mock.reset();
 });
 
+/** Waits for the end of a job */
+async function finished(jobId: string) {
+  for (let i = 0; i < 500; i++) {
+    const progress = (await app.inject({ method: 'GET', url: `/api/transfer/${jobId}` })).json();
+    if (!['queued', 'active'].includes(progress.status)) return progress;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('The job did not end');
+}
+
 describe('POST /api/transfer', () => {
   it('returns 400 when missing required fields', async () => {
     const response = await app.inject({
@@ -543,68 +553,70 @@ describe('POST /api/transfer/:jobId/cleanup', () => {
 
   it('deletes local files during cleanup', async () => {
     const testDir = '/tmp/test-storage';
-    const testFile = `${testDir}/cleanup-test-${Date.now()}.txt`;
+    const fileName = `cleanup-test-${Date.now()}.txt`;
+    const destName = `cleanup-dest-${Date.now()}`;
     await fsPromises.mkdir(testDir, { recursive: true });
-    await fsPromises.writeFile(testFile, 'test content');
+    await fsPromises.writeFile(`${testDir}/${fileName}`, 'test content');
 
-    const fileName = testFile.replace(`${testDir}/`, '');
+    try {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/transfer',
+        payload: {
+          source: 'local:local-0',
+          destination: `local:local-0/${destName}`,
+          // The missing file makes the job fail, so that cleanup is allowed
+          items: [fileName, 'missing.txt'].map((name) => ({ path: name, type: 'file' })),
+        },
+      });
+      const { jobId } = created.json();
+      expect(await finished(jobId)).toMatchObject({ status: 'failed', completedFiles: 1 });
+      expect(await fsPromises.readdir(`${testDir}/${destName}`)).toEqual([fileName]);
 
-    jest.spyOn(transferQueue, 'getJob').mockReturnValueOnce({
-      id: 'local-cleanup-job',
-      type: 'local-upload',
-      status: 'failed',
-      files: [
-        { sourcePath: `src/${fileName}`, destinationPath: fileName, size: 12, status: 'completed', loaded: 12 },
-      ],
-      abortController: new AbortController(),
-      createdAt: Date.now(),
-      completedAt: Date.now(),
-      destination: { type: 'local', locationId: 'local-0', basePath: '' },
-    });
+      const response = await app.inject({ method: 'POST', url: `/api/transfer/${jobId}/cleanup` });
 
-    const response = await app.inject({
-      method: 'POST',
-      url: '/api/transfer/local-cleanup-job/cleanup',
-    });
-
-    expect(response.statusCode).toBe(200);
-    const body = JSON.parse(response.body);
-    expect(body.cleaned).toBe(1);
-    expect(body.errors).toBe(0);
-
-    await expect(fsPromises.access(testFile)).rejects.toThrow();
+      expect(response.json()).toMatchObject({ cleaned: 1, errors: 0 });
+      expect(await fsPromises.readdir(`${testDir}/${destName}`)).toEqual([]);
+      expect(await fsPromises.readFile(`${testDir}/${fileName}`, 'utf8')).toBe('test content');
+    } finally {
+      await fsPromises.rm(`${testDir}/${fileName}`, { force: true });
+      await fsPromises.rm(`${testDir}/${destName}`, { recursive: true, force: true });
+    }
   });
 
   it('deletes completed files during cleanup of failed job', async () => {
-    s3Mock.on(DeleteObjectCommand).resolves({});
-
-    jest.spyOn(transferQueue, 'getJob').mockReturnValueOnce({
-      id: 'failed-job-id',
-      type: 'cross-storage',
-      status: 'failed',
-      files: [
-        { sourcePath: 'src/report.txt', destinationPath: 'report.txt', size: 100, status: 'completed', loaded: 100 },
-        { sourcePath: 'src/pending.txt', destinationPath: 'pending.txt', size: 50, status: 'cancelled', loaded: 0 },
-      ],
-      abortController: new AbortController(),
-      createdAt: Date.now(),
-      completedAt: Date.now(),
-      destination: { type: 's3', locationId: 'dest-bucket', basePath: 'output' },
+    const notFound = Object.assign(new Error('NotFound'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
+    const stored = new Set(['source-bucket/report.txt']);
+    s3Mock.on(HeadObjectCommand).callsFake(({ Bucket, Key }) => {
+      if (!stored.has(`${Bucket}/${Key}`)) throw notFound;
+      return { ContentLength: 100, ETag: '"report"' };
+    });
+    s3Mock.on(CopyObjectCommand).callsFake(({ Bucket, Key }) => {
+      stored.add(`${Bucket}/${Key}`);
+      return { CopyObjectResult: { ETag: '"report"' } };
+    });
+    s3Mock.on(DeleteObjectCommand).callsFake(({ Bucket, Key }) => {
+      stored.delete(`${Bucket}/${Key}`);
+      return {};
     });
 
-    const deleteCallsBefore = s3Mock.commandCalls(DeleteObjectCommand).length;
-
-    const response = await app.inject({
+    const created = await app.inject({
       method: 'POST',
-      url: '/api/transfer/failed-job-id/cleanup',
+      url: '/api/transfer',
+      payload: {
+        source: 's3:source-bucket',
+        destination: 's3:dest-bucket/output',
+        items: ['report.txt', 'missing.txt'].map((name) => ({ path: name, type: 'file' })),
+      },
     });
+    const { jobId } = created.json();
+    expect(await finished(jobId)).toMatchObject({ status: 'failed', completedFiles: 1 });
+    expect([...stored]).toEqual(['source-bucket/report.txt', 'dest-bucket/output/report.txt']);
 
-    expect(response.statusCode).toBe(200);
-    const body = JSON.parse(response.body);
-    expect(body.cleaned).toBe(1);
-    expect(body.errors).toBe(0);
+    const response = await app.inject({ method: 'POST', url: `/api/transfer/${jobId}/cleanup` });
 
-    const deleteCallsAfter = s3Mock.commandCalls(DeleteObjectCommand).length;
-    expect(deleteCallsAfter - deleteCallsBefore).toBe(1);
+    expect(response.json()).toMatchObject({ cleaned: 1, errors: 0 });
+    expect([...stored]).toEqual(['source-bucket/report.txt']);
+    expect(s3Mock.commandCalls(DeleteObjectCommand)).toHaveLength(1);
   });
 });

@@ -439,9 +439,9 @@ describe('Hugging Face', () => {
     served.length = 0;
     proxied.length = 0;
     const [, [file], download] = queue.mock.calls[0];
-    // The upload that follows needs a real S3 server
+    // The upload that follows needs a real S3 server, as does the check before for an existing file
     await download(file, new AbortController().signal, () => undefined).catch(() => undefined);
-    expect(served.slice(0, 4)).toEqual(hops);
+    expect(served.filter((request) => request.startsWith('GET ')).slice(0, 4)).toEqual(hops);
     expect(proxied).toEqual(expectedAtProxy);
   });
 });

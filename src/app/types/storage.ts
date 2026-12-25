@@ -167,6 +167,8 @@ export interface TransferFileJob {
   error?: string;
   /** Moves only: the source delete was sent ('started'), confirmed ('done') or not confirmed ('failed') */
   sourceRemoval?: 'started' | 'done' | 'failed';
+  /** What happened at the destination; unset if nothing did. Older storage backends do not send it. */
+  result?: 'skipped' | 'replaced' | 'added';
 }
 
 export interface TransferProgress {
@@ -182,6 +184,9 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
-  /** Missing when the project runs an older storage backend, whose cleanup deletes moved files */
+  /**
+   * Missing when the project runs an older storage backend, whose cleanup deletes moved files and
+   * files that were there before
+   */
   cleanupKeepsMovedFiles?: boolean;
 }

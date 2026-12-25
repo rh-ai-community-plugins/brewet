@@ -20,7 +20,7 @@ import {
 import https from 'https';
 import objectRoutes from '../../src/routes/api/objects/index';
 import transferRoutes from '../../src/routes/api/transfer/index';
-import { forgetWrites } from '../../src/utils/transferPaths';
+import { forgetWrites } from '../../src/utils/transferWrites';
 import { TransferJob, transferQueue } from '../../src/utils/transferQueue';
 
 const mockRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'brewet-move-')));
@@ -261,20 +261,21 @@ describe('cancel around the source delete', () => {
   });
 
   it.each([
-    ['happened anyway', 'after', { 's3-dest/a.txt': 'A' }],
-    ['did not happen', 'before', { 's3-dest/a.txt': 'A', 's3-source/a.txt': 'A' }],
-  ])('keeps the destination when the source delete reports an error but %s', async (_name, when, expected) => {
-    await put('s3-source/a.txt', 'A');
-    (when === 'after' ? after : before)['delete s3-source/a.txt'] = () => {
+    // Two names, because the path stays in use for a while afterwards
+    ['happened anyway', 'after', 'a1.txt', ['s3-dest/a1.txt']],
+    ['did not happen', 'before', 'a2.txt', ['s3-dest/a2.txt', 's3-source/a2.txt']],
+  ])('keeps the destination when the source delete reports an error but %s', async (_name, when, name, expected) => {
+    await put(`s3-source/${name}`, 'A');
+    (when === 'after' ? after : before)[`delete s3-source/${name}`] = () => {
       throw Object.assign(new Error('InternalError'), { $metadata: { httpStatusCode: 500 } });
     };
-    const id = await start('s3:s3-source', 's3:s3-dest', ['a.txt']);
+    const id = await start('s3:s3-source', 's3:s3-dest', [name]);
     await finished(id);
     await cleanup(id);
 
-    expect(await stored()).toEqual(expected);
-    expect(await progress(id)).toMatchObject({ status: 'failed', error: '"a.txt" was copied, but it is not known whether its source was removed' });
-    expect(await fileOf(id, 'a.txt')).toMatchObject({ sourceRemoval: 'failed' });
+    expect(await stored()).toEqual(Object.fromEntries(expected.map((place) => [place, 'A'])));
+    expect(await progress(id)).toMatchObject({ status: 'failed', error: `"${name}" was copied, but it is not known whether its source was removed` });
+    expect(await fileOf(id, name)).toMatchObject({ sourceRemoval: 'failed' });
   });
 });
 

@@ -9,8 +9,6 @@ import { Upload } from '@aws-sdk/lib-storage';
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import http from 'http';
 import https from 'https';
-import { createWriteStream } from 'fs';
-import { promises as fsPromises } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
@@ -23,7 +21,6 @@ import {
   getProxyConfig,
 } from '../../../utils/config';
 import { isInvalidProxyError, proxyAgentFor } from '../../../utils/proxy';
-import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
   validateContinuationToken,
@@ -40,12 +37,19 @@ import {
   receiveFile,
   uploadWithCleanup,
 } from '../../../utils/streamHelpers';
-import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
-import { destinationKey, noteWrite, withPaths } from '../../../utils/transferPaths';
+import {
+  transferQueue,
+  TransferExecutor,
+  TransferFileJob,
+  TransferJobDestination,
+} from '../../../utils/transferQueue';
+import { destinationKey, StoragePath, withPaths } from '../../../utils/transferPaths';
+import { findExisting, saveStream, writeDestination } from '../../../utils/transferWrites';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
 const MAX_CONTAINS_SCAN_PAGES = 5;
+const HF_ANSWER_TIMEOUT_MS = 60_000;
 
 interface FilterMeta {
   q?: string;
@@ -753,6 +757,24 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         : http.request(options, callback);
     };
 
+    /**
+     * Ends a request when `signal` aborts, or when it takes too long to answer. Aborting it later
+     * also ends the stream of the answer.
+     *
+     * @returns Call when the answer is here
+     */
+    const limitRequest = (request: http.ClientRequest, signal?: AbortSignal): (() => void) => {
+      const abort = () => request.destroy(new Error('Cancelled'));
+      signal?.addEventListener('abort', abort, { once: true });
+      request.on('close', () => signal?.removeEventListener('abort', abort));
+      const timer = setTimeout(
+        () => request.destroy(new Error('HuggingFace did not answer in time')),
+        HF_ANSWER_TIMEOUT_MS,
+      ).unref();
+      if (signal?.aborted) abort();
+      return () => clearTimeout(timer);
+    };
+
     const fetchJSON = (url: string, includeAuth = true, redirectCount = 0): Promise<any> =>
       new Promise((resolve, reject) => {
         if (redirectCount > 10) {
@@ -761,6 +783,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
         const request = makeRequest(url, (res: http.IncomingMessage) => {
           if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            answered();
             const parsed = resolveRedirectUrl(res.headers.location, url);
             res.resume();
             if (isBlockedRedirect(parsed)) {
@@ -774,7 +797,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           }
           let data = '';
           res.on('data', (chunk: Buffer) => { data += chunk; });
+          res.on('error', reject);
           res.on('end', () => {
+            answered();
             if (res.statusCode && res.statusCode >= 400) {
               let detail = '';
               try { detail = JSON.parse(data).error; } catch { /* use raw body */ }
@@ -784,12 +809,17 @@ export default async (fastify: FastifyInstance): Promise<void> => {
             try { resolve(JSON.parse(data)); } catch { reject(new Error('Invalid JSON response')); }
           });
         }, includeAuth);
-        request.on('error', reject);
+        const answered = limitRequest(request);
+        request.on('error', (err) => {
+          answered();
+          reject(err);
+        });
         request.end();
       });
 
     const downloadFile = (
       url: string,
+      signal: AbortSignal,
       redirectCount = 0,
       includeAuth = true,
     ): Promise<{ stream: Readable; contentLength: number }> =>
@@ -800,6 +830,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
         const request = makeRequest(url, (res: http.IncomingMessage) => {
           if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            answered();
             const parsed = resolveRedirectUrl(res.headers.location, url);
             res.resume();
             if (isBlockedRedirect(parsed)) {
@@ -808,23 +839,30 @@ export default async (fastify: FastifyInstance): Promise<void> => {
             }
             const resolvedUrl = parsed!.href;
             const sendAuth = isHuggingFaceHost(parsed);
-            downloadFile(resolvedUrl, redirectCount + 1, sendAuth).then(resolve).catch(reject);
+            downloadFile(resolvedUrl, signal, redirectCount + 1, sendAuth).then(resolve).catch(reject);
             return;
           }
           if (res.statusCode && res.statusCode >= 400) {
             let data = '';
             res.on('data', (chunk: Buffer) => { data += chunk; });
+            res.on('error', reject);
             res.on('end', () => {
+              answered();
               let detail = '';
               try { detail = JSON.parse(data).error; } catch { /* use status code */ }
               reject(new Error(detail || `Download failed with status ${res.statusCode}`));
             });
             return;
           }
+          answered();
           const contentLength = parseInt(res.headers['content-length'] || '0', 10);
           resolve({ stream: res as unknown as Readable, contentLength });
         }, includeAuth);
-        request.on('error', reject);
+        const answered = limitRequest(request, signal);
+        request.on('error', (err) => {
+          answered();
+          reject(err);
+        });
         request.end();
       });
 
@@ -842,7 +880,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           await fetchJSON('https://huggingface.co/api/whoami-v2');
         } catch (whoamiErr: unknown) {
           const msg = whoamiErr instanceof Error ? whoamiErr.message : String(whoamiErr);
-          if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(msg)) {
+          if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|did not answer/i.test(msg)) {
             req.log.error(whoamiErr, 'HuggingFace whoami check failed due to network error');
             return reply.code(502).send({
               error: 'HuggingFace Unreachable',
@@ -883,81 +921,72 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         loaded: 0,
       }));
 
-      const executor = async (
+      const destination: TransferJobDestination = body.destinationType === 's3'
+        ? { type: 's3', locationId: body.bucketName!, basePath: '' }
+        : { type: 'local', locationId: body.localLocationId!, basePath: body.localPath || '' };
+
+      /** @returns The ETag, for S3 */
+      const importFile = async (
         file: TransferFileJob,
         signal: AbortSignal,
         onProgress: (loaded: number) => void,
-      ): Promise<void> => {
-        if (signal.aborted) throw new Error('Cancelled');
-
+        tempPath: string,
+      ): Promise<string | undefined | void> => {
         const url = `https://huggingface.co/${body.modelId}/resolve/main/${file.sourcePath}`;
-        const { stream, contentLength } = await downloadFile(url);
-        file.size = contentLength;
+        const download = async (): Promise<Readable> => {
+          const { stream, contentLength } = await downloadFile(url, signal);
+          file.size = contentLength;
+          return stream;
+        };
 
+        if (destination.type === 'local') return saveStream(tempPath, signal, onProgress, download);
+
+        const stream = await download();
         if (signal.aborted) {
           stream.destroy();
           throw new Error('Cancelled');
         }
 
-        if (body.destinationType === 's3') {
-          const { s3Client } = getS3Config();
-          const progressTransform = createProgressTransform(onProgress);
-          const passThrough = new PassThrough();
+        const { s3Client } = getS3Config();
+        const progressTransform = createProgressTransform(onProgress);
+        const passThrough = new PassThrough();
 
-          const pipelinePromise = pipeline(stream, progressTransform, passThrough, { signal });
-          const upload = new Upload({
-            client: s3Client,
-            ...multipartSettings(contentLength),
-            leavePartsOnError: false,
-            params: {
-              Bucket: body.bucketName!,
-              Key: file.destinationPath,
-              Body: passThrough,
-            },
-          });
+        const pipelinePromise = pipeline(stream, progressTransform, passThrough, { signal });
+        const upload = new Upload({
+          client: s3Client,
+          ...multipartSettings(file.size),
+          leavePartsOnError: false,
+          params: {
+            Bucket: body.bucketName!,
+            Key: file.destinationPath,
+            Body: passThrough,
+          },
+        });
 
-          await Promise.all([
-            pipelinePromise,
-            uploadWithCleanup(upload, (uploaded) => { file.uploadLoaded = uploaded; }),
-          ]);
-        } else {
-          const destRelative = body.localPath
-            ? path.join(body.localPath, file.destinationPath)
-            : file.destinationPath;
-          const destAbsolute = await validatePath(body.localLocationId!, destRelative);
-          await fsPromises.mkdir(path.dirname(destAbsolute), { recursive: true });
-
-          const progressTransform = createProgressTransform(onProgress);
-          const writeStream = createWriteStream(destAbsolute);
-
-          try {
-            await pipeline(stream, progressTransform, writeStream, { signal });
-          } catch (err: unknown) {
-            await fsPromises.unlink(destAbsolute).catch(() => {});
-            throw err;
-          }
-        }
+        const [, etag] = await Promise.all([
+          pipelinePromise,
+          uploadWithCleanup(upload, (uploaded) => { file.uploadLoaded = uploaded; }),
+        ]);
+        return etag;
       };
 
-      const destination: TransferJobDestination = body.destinationType === 's3'
-        ? { type: 's3', locationId: body.bucketName!, basePath: '' }
-        : { type: 'local', locationId: body.localLocationId!, basePath: body.localPath || '' };
-
-      // Not while a transfer is moving a file away from, or to, the same path
-      const lockedExecutor: typeof executor = async (file, signal, onProgress) => {
-        const key = await destinationKey({
+      const executor: TransferExecutor = async (file, signal, onProgress) => {
+        const place: StoragePath = {
           type: destination.type,
           locationId: destination.locationId,
           path: path.posix.join(destination.basePath, file.destinationPath),
-        });
+        };
+        const key = await destinationKey(place);
+        // Not while a transfer is moving a file away from, or to, the same path
         await withPaths([key], async () => {
-          if (signal.aborted) throw new Error('Cancelled');
-          noteWrite(key, file);
-          await executor(file, signal, onProgress);
+          const existing = await findExisting(place);
+          await writeDestination(file, place, key, signal, { existing, mayReplace: true }, (tempPath) =>
+            importFile(file, signal, onProgress, tempPath),
+          );
         });
       };
 
-      const jobId = transferQueue.queueJob('huggingface', files, lockedExecutor, destination);
+      const jobId = transferQueue.queueJob('huggingface', files, executor, destination);
 
       return reply.send({
         jobId,

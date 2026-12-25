@@ -83,7 +83,8 @@ const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ titl
 
 /**
  * Cleanup of the copies that a cancelled transfer leaves at the destination. 'unsupported': not
- * done, because the storage backend of the project is too old to spare the files that were moved.
+ * done, because the storage backend of the project is too old to spare the files that were moved,
+ * and those that were there before.
  */
 type CleanupState = 'running' | 'done' | 'incomplete' | 'unsupported';
 
@@ -209,7 +210,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const { jobId: id } = cancelled;
       const update = (state: CleanupState) => mountedRef.current && setCleanupState(state);
 
-      if (deleteSource && !cancelled.cleanupKeepsMovedFiles) {
+      if (!cancelled.cleanupKeepsMovedFiles) {
         update('unsupported');
       } else {
         update('running');
@@ -219,19 +220,17 @@ const TransferModal: React.FC<TransferModalProps> = ({
         } catch {
           update('incomplete');
         }
-        if (deleteSource) {
-          // The last files may still have been moving when the job was cancelled: ask how that ended
-          try {
-            const final = await storageService.getTransferProgress(namespace, id);
-            if (mountedRef.current) setProgress(final);
-          } catch {
-            // Those files then stay listed as not confirmed
-          }
+        // The last files may still have been on their way when the job was cancelled: ask how that ended
+        try {
+          const final = await storageService.getTransferProgress(namespace, id);
+          if (mountedRef.current) setProgress(final);
+        } catch {
+          // Files that were being moved then stay listed as not confirmed
         }
       }
       transferEmitter.emit('transfer:cancelled', { jobId: id });
     },
-    [namespace, deleteSource],
+    [namespace],
   );
 
   const startTransfer = useCallback(
@@ -574,6 +573,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 id="conflict-overwrite"
                 name="conflict-resolution"
                 label="Overwrite existing files"
+                description="A replaced file cannot be restored, even if you cancel the transfer."
                 isChecked={conflictResolution === 'overwrite'}
                 onChange={() => setConflictResolution('overwrite')}
               />
@@ -618,14 +618,15 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
   const cancelledFiles = useMemo(() => groupMovedFiles(progress?.files ?? []), [progress]);
 
-  const renderCancelled = ({ completedFiles, totalFiles }: TransferProgress) => {
+  const renderCancelled = ({ completedFiles, totalFiles, files }: TransferProgress) => {
     if (cleanupState === 'unsupported') {
       return (
         <>
           <p>
-            Brewet cannot tell which files were moved, because this project runs an older storage backend. Files may
-            be at the source, at the destination, or both: check both locations. Nothing was removed from the
-            destination.
+            {deleteSource
+              ? 'Brewet cannot tell which files were moved, because this project runs an older storage backend. Files may be at the source, at the destination, or both: check both locations.'
+              : 'Brewet cannot tell which copies can be removed, because this project runs an older storage backend. Copies may still be at the destination.'}{' '}
+            Nothing was removed from the destination.
           </p>
           <p>
             To update the storage backend, click &quot;Edit Brewet configuration&quot; (the pencil icon in the
@@ -636,13 +637,14 @@ const TransferModal: React.FC<TransferModalProps> = ({
     }
 
     const { moved, unconfirmed, notMoved } = cancelledFiles;
+    const replaced = files.filter((f) => f.result === 'replaced').length;
     return (
       <>
         {deleteSource ? (
           <>
             <p>
-              {fileCount(moved.length)} moved to the destination, {fileCount(notMoved.length)} not moved and still at
-              the source.
+              {fileCount(moved.length)} moved to the destination, {fileCount(notMoved.length)} not moved and not
+              removed from the source by this transfer.
             </p>
             {unconfirmed.length > 0 && (
               <p>
@@ -660,6 +662,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
         {cleanupState === 'done' && !deleteSource && <p>The copies were removed from the destination.</p>}
         {cleanupState === 'incomplete' && (
           <p>Some copies could not be removed and may still be at the destination.</p>
+        )}
+        {cleanupState !== 'running' && replaced > 0 && (
+          <p>
+            {fileCount(replaced)} had already replaced an existing file and {replaced === 1 ? 'was' : 'were'} not
+            removed. The earlier version cannot be restored.
+          </p>
         )}
       </>
     );

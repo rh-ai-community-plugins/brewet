@@ -224,7 +224,7 @@ Click **Import from HuggingFace** in the Storage Browser toolbar to open the imp
 - **HuggingFace Token** (optional) — Required for gated models. If you have already saved a token in Settings, it is pre-filled.
 - **Exclude file extensions** — Comma-separated list of extensions to skip (e.g., `.onnx, .bin`). Files with these extensions will not be downloaded.
 
-Files are imported into the currently selected location and folder path.
+Files are imported into the currently selected location and folder path. Files that already exist there are replaced.
 
 ### Progress tracking
 
@@ -235,7 +235,7 @@ After clicking **Import**, the modal switches to a progress view:
 
 ### Cancelling an import
 
-Click **Cancel Import** to stop the process. After cancellation, you can choose to **Keep Files** (retain whatever was already imported) or **Delete Files** (clean up partially imported files).
+Click **Cancel Import** to stop the process. After cancellation, you can choose to **Keep Files** (retain whatever was already imported) or **Delete Files** (remove the files that this import added). Files that the import has replaced are never deleted, and their earlier version cannot be restored. A file that was not complete yet leaves the earlier version as it was.
 
 You can also close the modal while an import is in progress — the import continues in the background on the server.
 
@@ -259,27 +259,35 @@ Toggle **Remove source files after transfer (move)** to control whether the sour
 
 #### Step 2: Conflict resolution
 
-This step only appears if any of the selected files already exist at the destination. A list of conflicting files is shown with their source and destination sizes. Choose a resolution strategy:
+This step only appears if any of the selected files already exist at the destination, or if Brewet could not check that, for example because it is not allowed to read there. A list of conflicting files is shown with their source and destination sizes. Choose a resolution strategy:
 
-- **Overwrite existing files** — Replace destination files with source files.
+- **Overwrite existing files** — Replace destination files with source files. A replaced file cannot be restored, even if you cancel the transfer.
 - **Skip conflicting files** — Leave existing destination files untouched and only transfer non-conflicting files.
 - **Rename with suffix** — Add a numeric suffix to transferred files (e.g., `model_1.safetensors`).
+
+With **Skip** and **Rename**, a file is not transferred if Brewet still cannot check whether it exists at the destination.
+
+A folder cannot be moved or copied into itself or one of its subfolders.
 
 ![transfer-conflicts.png](img/transfer-conflicts.png)
 
 #### Step 3: Progress
 
-A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
+A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file or folder, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
 
-Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer completes, the Storage Browser file listing refreshes automatically.
+Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer ends while the modal is open, the Storage Browser file listing refreshes automatically.
 
-When you cancel a move, files that were already moved stay at the destination, because their source is gone. Files that were not moved stay at the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
+When you cancel a move, files that were already moved stay at the destination, because their source is gone. This transfer does not remove the other files from the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
 
 When you cancel a copy, the files already copied are removed from the destination. The dialog tells you if some copies could not be removed.
 
+After a cancel, files that were at the destination before are never removed. Files that the transfer had already replaced stay as they are: the earlier version cannot be restored. A copy that was changed since then stays too.
+
+On a PVC, a file is written under a hidden name (`.brewet-upload-<id>.tmp`) and gets its real name when it is complete. A transfer that is cancelled or fails partway therefore leaves the earlier version of the file intact, and no partial file. Replacing a file needs enough free space for both versions.
+
 A file that another transfer or import is using waits until that one is done. The other files continue meanwhile.
 
-If the dialog says that the project runs an older storage backend, it cannot tell which files were moved and removes nothing. Update the storage backend as described in [Updating the storage backend](#updating-the-storage-backend).
+If the dialog says that the project runs an older storage backend, it cannot tell which files may be removed, and removes nothing. Update the storage backend as described in [Updating the storage backend](#updating-the-storage-backend).
 
 ## Storage Management
 

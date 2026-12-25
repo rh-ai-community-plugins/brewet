@@ -1,7 +1,7 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import { mockClient } from 'aws-sdk-client-mock';
 import { S3Client } from '@aws-sdk/client-s3';
-import fs from 'fs';
+import { promises as fs } from 'fs';
 import https from 'https';
 import os from 'os';
 import path from 'path';
@@ -501,30 +501,24 @@ describe('POST /api/objects/huggingface-import', () => {
   // Partial file unlink on pipeline error (Fix #42 — issue 2)
   // ---------------------------------------------------------------------------
 
-  describe('local destination partial file unlink on pipeline error', () => {
+  describe('local destination when the download fails', () => {
     let httpsRequestSpy3: jest.SpyInstance | undefined;
     let queueJobSpy3: jest.SpyInstance | undefined;
     let validatePathSpy: jest.SpyInstance | undefined;
-    let mkdirSpy: jest.SpyInstance | undefined;
-    let unlinkSpy: jest.SpyInstance | undefined;
     let destDir: string | undefined;
 
-    afterEach(() => {
-      if (destDir) fs.rmSync(destDir, { recursive: true, force: true });
+    afterEach(async () => {
+      if (destDir) await fs.rm(destDir, { recursive: true, force: true });
       destDir = undefined;
       httpsRequestSpy3?.mockRestore();
       queueJobSpy3?.mockRestore();
       validatePathSpy?.mockRestore();
-      mkdirSpy?.mockRestore();
-      unlinkSpy?.mockRestore();
       httpsRequestSpy3 = undefined;
       queueJobSpy3 = undefined;
       validatePathSpy = undefined;
-      mkdirSpy = undefined;
-      unlinkSpy = undefined;
     });
 
-    it('unlinks the partial local file when the download stream errors during pipeline', async () => {
+    it('keeps the earlier file and leaves no partial one when the download stream errors during pipeline', async () => {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { transferQueue: mockedQueue } = require('../../src/utils/transferQueue');
       let capturedExecutor: ((...args: any[]) => Promise<void>) | null = null;
@@ -590,24 +584,19 @@ describe('POST /api/objects/huggingface-import', () => {
       expect(capturedExecutor).not.toBeNull();
       expect(capturedFiles).toHaveLength(1);
 
-      // Set up fs mocks for the executor invocation
-      destDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brewet-hf-partial-'));
-      const mockDestPath = path.join(destDir, 'model.bin');
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      validatePathSpy = jest.spyOn(require('../../src/utils/localStorage'), 'validatePath')
-        .mockResolvedValue(mockDestPath);
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      mkdirSpy = jest.spyOn(require('fs').promises, 'mkdir').mockResolvedValue(undefined as any);
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      unlinkSpy = jest.spyOn(require('fs').promises, 'unlink').mockResolvedValue(undefined as any);
+      destDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brewet-hf-partial-'));
+      validatePathSpy = jest
+        .spyOn(jest.requireActual('../../src/utils/localStorage'), 'validatePath')
+        .mockResolvedValue(path.join(destDir, 'model.bin'));
+      await fs.writeFile(path.join(destDir, 'model.bin'), 'earlier');
 
       // Invoke the executor — expect it to reject due to stream error
       await expect(
         capturedExecutor!(capturedFiles[0], new AbortController().signal, jest.fn()),
       ).rejects.toThrow('Simulated network error');
 
-      // The catch block must have called unlink on the partial destination file
-      expect(unlinkSpy).toHaveBeenCalledWith(mockDestPath);
+      expect(await fs.readdir(destDir)).toEqual(['model.bin']);
+      expect(await fs.readFile(path.join(destDir, 'model.bin'), 'utf8')).toBe('earlier');
     });
   });
 });

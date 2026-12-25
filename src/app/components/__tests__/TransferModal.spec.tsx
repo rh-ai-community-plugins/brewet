@@ -466,6 +466,7 @@ describe('TransferModal', () => {
         mockService.cleanupTransfer.mockReset();
         mockService.getTransferProgress.mockReset();
         mockService.cleanupTransfer.mockResolvedValue({ cleaned: 0, errors: 0, remaining: 0, jobId: 'job-x' });
+        mockService.getTransferProgress.mockRejectedValue(new Error('offline'));
         emit.mockClear();
       });
 
@@ -498,7 +499,7 @@ describe('TransferModal', () => {
         await cancel(cancelledWith([moved, moving, notMoved]));
 
         expect(
-          await screen.findByText('2 files moved to the destination, 1 file not moved and still at the source.'),
+          await screen.findByText('2 files moved to the destination, 1 file not moved and not removed from the source by this transfer.'),
         ).toBeInTheDocument();
         expect(names('Moved')).toEqual(['a.txt', 'last.txt']);
         expect(names('Not moved')).toEqual(['kept.txt']);
@@ -532,9 +533,30 @@ describe('TransferModal', () => {
         expect(emit).toHaveBeenCalledWith('transfer:cancelled', { jobId: 'job-x' });
       });
 
-      it('should clean up a copy also with an older storage backend', async () => {
-        await cancel(cancelledWith([file('a.txt')], { cleanupKeepsMovedFiles: undefined }), { copy: true });
+      it('should clean up a copy', async () => {
+        await cancel(cancelledWith([file('a.txt')]), { copy: true });
         expect(await screen.findByText('The copies were removed from the destination.')).toBeInTheDocument();
+        expect(screen.queryByText(/cannot be restored/)).not.toBeInTheDocument();
+      });
+
+      it('should not let an older storage backend clean up a copy, and say that copies may remain', async () => {
+        await cancel(cancelledWith([file('a.txt')], { cleanupKeepsMovedFiles: undefined }), { copy: true });
+        expect(await screen.findByText(/Copies may still be at the destination/)).toBeInTheDocument();
+        expect(screen.getByText(/Edit Brewet configuration/)).toBeInTheDocument();
+        expect(screen.queryByText(/were removed/)).not.toBeInTheDocument();
+        expect(mockService.cleanupTransfer).not.toHaveBeenCalled();
+      });
+
+      it('should say that replaced files stay, as known after the cleanup', async () => {
+        mockService.getTransferProgress.mockResolvedValue(
+          cancelledWith([file('a.txt'), file('b.txt', { result: 'replaced' })]),
+        );
+        await cancel(cancelledWith([file('a.txt'), file('b.txt', { status: 'cancelled' })]), { copy: true });
+        expect(
+          await screen.findByText(
+            '1 file had already replaced an existing file and was not removed. The earlier version cannot be restored.',
+          ),
+        ).toBeInTheDocument();
       });
 
       it.each([

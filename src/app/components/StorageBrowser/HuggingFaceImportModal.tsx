@@ -29,6 +29,7 @@ import {
 import { storageService } from '~/app/services/storageService';
 import { apiClient } from '~/app/services/apiClient';
 import { formatBytes } from '~/app/utils/format';
+import { transferEmitter } from '~/app/utils/emitter';
 import type { StorageLocation, TransferProgress, TransferFileJob } from '~/app/types/storage';
 
 const MODEL_ID_REGEX = /^[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/;
@@ -130,6 +131,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
+  const [isCleanupIncomplete, setIsCleanupIncomplete] = useState(false);
   const eventSourceRef = useRef<EventSource | null>(null);
   const mountedRef = useRef(true);
 
@@ -225,6 +227,8 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
             eventSourceRef.current = null;
             if (data.status === 'completed') {
               onComplete();
+            } else {
+              transferEmitter.emit('transfer:cancelled', { jobId: data.jobId });
             }
           }
         } catch {
@@ -259,18 +263,25 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   const handleDeleteCancelledFiles = useCallback(async () => {
     if (!jobId) return;
     setIsCleaning(true);
+    setIsCleanupIncomplete(false);
+    let isComplete = false;
     try {
-      await storageService.cleanupTransfer(namespace, jobId);
+      const result = await storageService.cleanupTransfer(namespace, jobId);
+      isComplete = (result.remaining ?? result.errors) === 0;
     } catch {
-      // best effort
-    } finally {
-      if (mountedRef.current) setIsCleaning(false);
+      // Told below
     }
-    onClose();
+    transferEmitter.emit('transfer:cancelled', { jobId });
+    if (!mountedRef.current) return;
+    setIsCleaning(false);
+    if (isComplete) onClose();
+    else setIsCleanupIncomplete(true);
   }, [namespace, jobId, onClose]);
 
   const isImporting = jobId !== null;
   const isFinished = progress?.status === 'completed' || progress?.status === 'failed' || progress?.status === 'cancelled';
+
+  const replacedFiles = (progress?.files ?? []).filter((f) => f.result === 'replaced').length;
 
   const progressPercent =
     progress?.totalFiles && progress.totalFiles > 0
@@ -356,7 +367,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
 
             <Content component="small">
               Files will be imported into <strong>{location.name}</strong>
-              {currentPath ? ` / ${currentPath}` : ''}.
+              {currentPath ? ` / ${currentPath}` : ''}. Files that already exist there are replaced.
             </Content>
 
             {error && (
@@ -430,7 +441,23 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
 
             {progress?.status === 'cancelled' && (
               <Alert variant="warning" title="Import cancelled" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} of {progress.totalFiles} files have already been downloaded. You can keep or delete them.
+                <p>
+                  {progress.completedFiles} of {progress.totalFiles} files have already been downloaded. You can keep or delete them.
+                </p>
+                {!progress.cleanupKeepsMovedFiles ? (
+                  <p>
+                    This project runs an older storage backend: deleting also removes files that replaced an earlier
+                    version.
+                  </p>
+                ) : (
+                  replacedFiles > 0 && (
+                    <p>
+                      {replacedFiles} of them replaced an existing file and will not be deleted. The earlier version
+                      cannot be restored.
+                    </p>
+                  )
+                )}
+                {isCleanupIncomplete && <p>Some files could not be deleted and may still be there.</p>}
               </Alert>
             )}
           </div>
