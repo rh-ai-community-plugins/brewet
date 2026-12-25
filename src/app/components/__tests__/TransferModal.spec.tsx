@@ -163,6 +163,20 @@ describe('TransferModal', () => {
       expect(screen.getByLabelText(/Rename with suffix/)).not.toBeChecked();
     });
 
+    it('should not show a size of zero for a source file that could not be read', async () => {
+      mockService.checkConflicts.mockResolvedValue({
+        conflicts: [{ path: 'file1.txt', sourceSize: null, destinationSize: 512 }],
+        nonConflicting: [],
+      });
+
+      render(<TransferModal {...defaultProps} />);
+      await userEvent.click(screen.getByText('Select destination...'));
+      await userEvent.click(screen.getByText('dest-bucket'));
+      await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+      expect(await screen.findByText(/source: unknown size, dest: 512/)).toBeInTheDocument();
+    });
+
     it('should show warning from conflict check', async () => {
       mockService.checkConflicts.mockResolvedValue({
         conflicts: [{ path: 'big.bin', sourceSize: 999, destinationSize: 111 }],

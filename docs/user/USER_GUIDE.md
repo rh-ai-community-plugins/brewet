@@ -259,7 +259,7 @@ This step only appears if any of the selected files already exist at the destina
 
 #### Step 3: Progress
 
-A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears.
+A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
 
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer completes, the Storage Browser file listing refreshes automatically.
 

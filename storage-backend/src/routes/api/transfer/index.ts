@@ -60,7 +60,8 @@ interface ConflictCheckRequest {
 
 interface ConflictEntry {
   path: string;
-  sourceSize: number;
+  /** null when the size of the source file could not be read */
+  sourceSize: number | null;
   destinationSize: number;
 }
 
@@ -82,12 +83,66 @@ function parseTransferPath(transferPath: string): [string, string, string] {
   return [type, rest.substring(0, slashIdx), rest.substring(slashIdx + 1)];
 }
 
+type SizeLookup = { size: number } | { error: string };
+
+/** Turns a failed size lookup into a message that is safe to show; the cause is only logged. */
+function failedLookup(filePath: string, err?: unknown): SizeLookup {
+  const { name, code, $metadata } = (err ?? {}) as {
+    name?: string;
+    code?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const httpStatus = $metadata?.httpStatusCode;
+
+  let reason = 'its size could not be read';
+  if (code === 'ENOENT' || httpStatus === 404) {
+    reason = 'the file was not found';
+  } else if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) {
+    reason = 'access was denied';
+  }
+
+  const cause = err === undefined ? 'no size in the response' : code ?? httpStatus ?? name;
+  console.warn(`Size lookup failed for ${JSON.stringify(filePath)}: ${cause}`);
+  return { error: `"${filePath}" was not transferred: ${reason}` };
+}
+
+async function lookupS3Size(bucketName: string, key: string): Promise<SizeLookup> {
+  try {
+    const { s3Client } = getS3Config();
+    const head = await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
+    return head.ContentLength === undefined ? failedLookup(key) : { size: head.ContentLength };
+  } catch (err: unknown) {
+    return failedLookup(key, err);
+  }
+}
+
+async function lookupLocalSize(locationId: string, relativePath: string): Promise<SizeLookup> {
+  try {
+    const stats = await fs.stat(await resolveLocalPath(locationId, relativePath));
+    return { size: stats.size };
+  } catch (err: unknown) {
+    return failedLookup(relativePath, err);
+  }
+}
+
+/** A file whose size is unknown enters the job as already failed, so the queue never runs it. */
+function createFileJob(
+  sourcePath: string,
+  destinationPath: string,
+  lookup: SizeLookup,
+): TransferFileJob {
+  const job: TransferFileJob = { sourcePath, destinationPath, size: 0, status: 'pending', loaded: 0 };
+  return 'error' in lookup
+    ? { ...job, status: 'failed', error: lookup.error }
+    : { ...job, size: lookup.size };
+}
+
 async function listS3DirectoryRecursive(
   bucketName: string,
   prefix: string,
-): Promise<{ key: string; size: number }[]> {
+): Promise<{ key: string; lookup: SizeLookup }[]> {
   const { s3Client } = getS3Config();
-  const results: { key: string; size: number }[] = [];
+  const results: { key: string; lookup: SizeLookup }[] = [];
   let token: string | undefined;
 
   do {
@@ -103,7 +158,10 @@ async function listS3DirectoryRecursive(
     if (response.Contents) {
       for (const obj of response.Contents) {
         if (obj.Key && !obj.Key.endsWith('.s3keep')) {
-          results.push({ key: obj.Key, size: obj.Size || 0 });
+          results.push({
+            key: obj.Key,
+            lookup: obj.Size === undefined ? failedLookup(obj.Key) : { size: obj.Size },
+          });
         }
       }
     }
@@ -121,8 +179,8 @@ async function listS3DirectoryRecursive(
 async function listLocalDirectoryRecursive(
   locationId: string,
   basePath: string,
-): Promise<{ relativePath: string; size: number }[]> {
-  const results: { relativePath: string; size: number }[] = [];
+): Promise<{ relativePath: string; lookup: SizeLookup }[]> {
+  const results: { relativePath: string; lookup: SizeLookup }[] = [];
 
   async function recurse(currentRelative: string): Promise<void> {
     const absolutePath = await resolveLocalPath(locationId, currentRelative || '.');
@@ -137,9 +195,10 @@ async function listLocalDirectoryRecursive(
         if (results.length >= MAX_EXPANDED_FILES) {
           throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }
-        const childAbsolute = await resolveLocalPath(locationId, childRelative);
-        const stats = await fs.stat(childAbsolute);
-        results.push({ relativePath: childRelative, size: stats.size });
+        results.push({
+          relativePath: childRelative,
+          lookup: await lookupLocalSize(locationId, childRelative),
+        });
       }
     }
   }
@@ -171,13 +230,7 @@ async function expandItemsToFiles(
         for (const f of s3Files) {
           const relPath = f.key.substring(prefix.length);
           if (!relPath) continue;
-          files.push({
-            sourcePath: f.key,
-            destinationPath: path.posix.join(item.path, relPath),
-            size: f.size,
-            status: 'pending',
-            loaded: 0,
-          });
+          files.push(createFileJob(f.key, path.posix.join(item.path, relPath), f.lookup));
         }
         // For S3-source transfers, create .s3keep markers for empty S3 source prefixes
         if (destType === 's3' && s3Files.length === 0) {
@@ -187,19 +240,16 @@ async function expandItemsToFiles(
             size: 0,
             status: 'pending',
             loaded: 0,
+            isFolderMarker: true,
           });
         }
       } else {
         const localFiles = await listLocalDirectoryRecursive(sourceLocationId, itemPath);
         for (const f of localFiles) {
           const relPath = itemPath ? f.relativePath.substring(itemPath.length + 1) : f.relativePath;
-          files.push({
-            sourcePath: f.relativePath,
-            destinationPath: path.posix.join(item.path, relPath || f.relativePath),
-            size: f.size,
-            status: 'pending',
-            loaded: 0,
-          });
+          files.push(
+            createFileJob(f.relativePath, path.posix.join(item.path, relPath || f.relativePath), f.lookup),
+          );
         }
         // For local→S3 transfers, create .s3keep markers for empty local directories
         if (destType === 's3' && localFiles.length === 0) {
@@ -209,41 +259,16 @@ async function expandItemsToFiles(
             size: 0,
             status: 'pending',
             loaded: 0,
+            isFolderMarker: true,
           });
         }
       }
     } else {
-      let size = 0;
-      if (sourceType === 's3') {
-        const { s3Client } = getS3Config();
-        try {
-          const head = await s3Client.send(
-            new HeadObjectCommand({
-              Bucket: sourceLocationId,
-              Key: itemPath,
-            }),
-          );
-          size = head.ContentLength || 0;
-        } catch {
-          size = 0;
-        }
-      } else {
-        try {
-          const absPath = await resolveLocalPath(sourceLocationId, itemPath);
-          const stats = await fs.stat(absPath);
-          size = stats.size;
-        } catch {
-          size = 0;
-        }
-      }
-
-      files.push({
-        sourcePath: itemPath,
-        destinationPath: item.path,
-        size,
-        status: 'pending',
-        loaded: 0,
-      });
+      const lookup =
+        sourceType === 's3'
+          ? await lookupS3Size(sourceLocationId, itemPath)
+          : await lookupLocalSize(sourceLocationId, itemPath);
+      files.push(createFileJob(itemPath, item.path, lookup));
     }
   }
 
@@ -279,6 +304,10 @@ async function retryNetworkOperation<T>(
   throw new Error('Retries exhausted');
 }
 
+function sourceChangedMessage(file: TransferFileJob): string {
+  return `"${file.sourcePath}" was not transferred: the file changed during the transfer`;
+}
+
 async function transferS3ToS3(
   file: TransferFileJob,
   signal: AbortSignal,
@@ -293,7 +322,7 @@ async function transferS3ToS3(
   await retryNetworkOperation(async () => {
     if (signal.aborted) throw new Error('Cancelled');
 
-    if (file.size === 0) {
+    if (file.isFolderMarker) {
       await s3Client.send(
         new PutObjectCommand({
           Bucket: destBucket,
@@ -303,6 +332,7 @@ async function transferS3ToS3(
       );
       onProgress(file.size);
     } else if (file.size <= S3_COPY_SIZE_LIMIT) {
+      // Zero-byte objects are copied too: one that got content since the size lookup keeps it
       await s3Client.send(
         new CopyObjectCommand({
           Bucket: destBucket,
@@ -312,7 +342,13 @@ async function transferS3ToS3(
       );
       onProgress(file.size);
     } else {
-      // Multipart copy for objects > 5 GB (AWS single-part copy limit)
+      // Multipart copy for objects > 5 GB (AWS single-part copy limit).
+      // The byte ranges come from the size lookup, so the source must not change until the last part.
+      const headSource = () =>
+        s3Client.send(new HeadObjectCommand({ Bucket: sourceBucket, Key: file.sourcePath }));
+      const before = await headSource();
+      if (before.ContentLength !== file.size) throw new Error(sourceChangedMessage(file));
+
       const createResponse = await s3Client.send(
         new CreateMultipartUploadCommand({
           Bucket: destBucket,
@@ -351,6 +387,11 @@ async function transferS3ToS3(
 
           offset = end + 1;
           partNumber++;
+        }
+
+        const after = await headSource();
+        if (after.ContentLength !== file.size || after.ETag !== before.ETag) {
+          throw new Error(sourceChangedMessage(file));
         }
 
         await s3Client.send(
@@ -433,7 +474,7 @@ async function transferLocalToS3(
     ? path.posix.join(destPath, file.destinationPath)
     : file.destinationPath;
 
-  if (file.size === 0 && file.sourcePath.endsWith('/')) {
+  if (file.isFolderMarker) {
     await s3Client.send(
       new PutObjectCommand({
         Bucket: destBucket,
@@ -876,7 +917,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       if (exists) {
         conflicts.push({
           path: file.destinationPath,
-          sourceSize: file.size,
+          sourceSize: file.status === 'failed' ? null : file.size,
           destinationSize: destSize,
         });
       } else {
