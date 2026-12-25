@@ -30,6 +30,7 @@ import LocationToolbar from './LocationToolbar';
 import StorageBrowserToolbar from './StorageBrowserToolbar';
 import { useStorageLocations, LOCATION_STORAGE_KEY } from './useStorageLocations';
 import { useFileList } from './useFileList';
+import { fromSelectionKey, selectionKey } from './selectionKey';
 import type { FileInfo } from '~/app/types/storage';
 import './StorageBrowser.css';
 
@@ -60,7 +61,6 @@ const StorageBrowser: React.FC = () => {
   );
 
   const {
-    files,
     sortedFiles,
     filesLoading,
     filesError,
@@ -102,11 +102,19 @@ const StorageBrowser: React.FC = () => {
   const bulkDeleteButtonRef = useRef<HTMLButtonElement>(null);
   const createFolderButtonRef = useRef<HTMLButtonElement>(null);
   const uploadButtonRef = useRef<HTMLButtonElement>(null);
+  const fileListRef = useRef<HTMLDivElement>(null);
 
   const selectedFileInfos = useMemo(
-    () => files.filter((f) => selectedFiles.has(f.name)),
-    [files, selectedFiles],
+    () => [...selectedFiles].map(fromSelectionKey),
+    [selectedFiles],
   );
+
+  // Back to the button that opened a modal, or to the list if a reload has removed the button
+  const restoreFocus = useCallback((button: React.RefObject<HTMLButtonElement | null>) => {
+    requestAnimationFrame(() => {
+      (button.current?.isConnected ? button.current : fileListRef.current)?.focus();
+    });
+  }, []);
 
   // Navigation
   const navigateToLocation = useCallback(
@@ -178,42 +186,50 @@ const StorageBrowser: React.FC = () => {
   const handleDelete = useCallback(async () => {
     if (!selectedProject || !selectedLocation || !deleteTarget) return;
 
-    const filePath = currentPath
-      ? `${currentPath}${deleteTarget.name}${deleteTarget.isDirectory ? '/' : ''}`
-      : `${deleteTarget.name}${deleteTarget.isDirectory ? '/' : ''}`;
-    await storageService.deleteFile(selectedProject, selectedLocation, filePath);
+    try {
+      await storageService.deleteFile(
+        selectedProject,
+        selectedLocation,
+        `${currentPath}${selectionKey(deleteTarget)}`,
+      );
+    } catch (err) {
+      // Part of a folder may be gone
+      reloadFiles();
+      throw err;
+    }
     setDeleteTarget(null);
+    setSelectedFiles((prev) => new Set([...prev].filter((key) => key !== selectionKey(deleteTarget))));
     reloadFiles();
-    requestAnimationFrame(() => deleteTriggerRef.current?.focus());
-  }, [selectedProject, selectedLocation, deleteTarget, currentPath, reloadFiles]);
+    restoreFocus(deleteTriggerRef);
+  }, [selectedProject, selectedLocation, deleteTarget, currentPath, setSelectedFiles, reloadFiles, restoreFocus]);
 
   // Bulk delete
   const handleBulkDelete = useCallback(async () => {
     if (!selectedProject || !selectedLocation || selectedFiles.size === 0) return;
 
     const errors: string[] = [];
-    const fileMap = new Map(files.map((f) => [f.name, f]));
-    for (const fileName of selectedFiles) {
-      const file = fileMap.get(fileName);
-      if (!file) continue;
+    const failed = new Set<string>();
+    for (const key of selectedFiles) {
       try {
-        const filePath = currentPath
-          ? `${currentPath}${file.name}${file.isDirectory ? '/' : ''}`
-          : `${file.name}${file.isDirectory ? '/' : ''}`;
-        await storageService.deleteFile(selectedProject, selectedLocation, filePath);
+        await storageService.deleteFile(selectedProject, selectedLocation, `${currentPath}${key}`);
       } catch (err) {
-        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Failed'}`);
+        // Not found: nothing left to select
+        if ((err as { status?: number }).status !== 404) failed.add(key);
+        errors.push(`${key}: ${err instanceof Error ? err.message : 'Failed'}`);
       }
     }
 
     if (errors.length > 0) {
+      // The rest is gone, and part of a folder may be too
+      setSelectedFiles(failed);
+      reloadFiles();
       throw new Error(`Failed to delete ${errors.length} item(s): ${errors.join('; ')}`);
     }
     setIsBulkDeleteOpen(false);
     setSelectedFiles(new Set());
-    requestAnimationFrame(() => bulkDeleteButtonRef.current?.focus());
+    restoreFocus(bulkDeleteButtonRef);
     reloadFiles();
-  }, [selectedProject, selectedLocation, selectedFiles, files, currentPath, setSelectedFiles, reloadFiles]);
+  }, [selectedProject, selectedLocation, selectedFiles, currentPath, setSelectedFiles, reloadFiles, restoreFocus]);
 
   // Create folder
   const handleCreateFolder = useCallback(async (folderName: string) => {
@@ -368,36 +384,38 @@ const StorageBrowser: React.FC = () => {
       )}
 
       {/* File listing */}
-      {!selectedLocation ? (
-        <Content component="p" className="pf-v6-u-mt-md">
-          Select a storage location to browse files.
-        </Content>
-      ) : filesLoading ? (
-        <Bullseye className="pf-v6-u-mt-xl">
-          <Spinner aria-label="Loading files" />
-        </Bullseye>
-      ) : filesError ? (
-        <Alert variant="danger" title="Error loading files" isInline className="pf-v6-u-mt-md">
-          {filesError}
-        </Alert>
-      ) : (
-        <FileTable
-          files={sortedFiles}
-          selectedFiles={selectedFiles}
-          onSelectFiles={setSelectedFiles}
-          onFileClick={handleFileClick}
-          onPreview={(file) => setPreviewFile(file)}
-          onDownload={handleDownload}
-          onDelete={(file, triggerElement) => {
-            deleteTriggerRef.current = triggerElement;
-            setDeleteTarget(file);
-          }}
-          hasMore={hasMore}
-          isLoadingMore={isLoadingMore}
-          onLoadMore={loadMoreFiles}
-          searchText={searchText}
-        />
-      )}
+      <div ref={fileListRef} tabIndex={-1} role="region" aria-label="Files">
+        {!selectedLocation ? (
+          <Content component="p" className="pf-v6-u-mt-md">
+            Select a storage location to browse files.
+          </Content>
+        ) : filesLoading ? (
+          <Bullseye className="pf-v6-u-mt-xl">
+            <Spinner aria-label="Loading files" />
+          </Bullseye>
+        ) : filesError ? (
+          <Alert variant="danger" title="Error loading files" isInline className="pf-v6-u-mt-md">
+            {filesError}
+          </Alert>
+        ) : (
+          <FileTable
+            files={sortedFiles}
+            selectedFiles={selectedFiles}
+            onSelectFiles={setSelectedFiles}
+            onFileClick={handleFileClick}
+            onPreview={(file) => setPreviewFile(file)}
+            onDownload={handleDownload}
+            onDelete={(file, triggerElement) => {
+              deleteTriggerRef.current = triggerElement;
+              setDeleteTarget(file);
+            }}
+            hasMore={hasMore}
+            isLoadingMore={isLoadingMore}
+            onLoadMore={loadMoreFiles}
+            searchText={searchText}
+          />
+        )}
+      </div>
 
       {/* Delete confirmation modal */}
       {deleteTarget && (
@@ -406,7 +424,7 @@ const StorageBrowser: React.FC = () => {
           onConfirm={handleDelete}
           onClose={() => {
             setDeleteTarget(null);
-            requestAnimationFrame(() => deleteTriggerRef.current?.focus());
+            restoreFocus(deleteTriggerRef);
           }}
         />
       )}
@@ -426,11 +444,10 @@ const StorageBrowser: React.FC = () => {
       {isBulkDeleteOpen && (
         <BulkDeleteConfirmationModal
           selectedFiles={selectedFiles}
-          sortedFiles={sortedFiles}
           onConfirm={handleBulkDelete}
           onClose={() => {
             setIsBulkDeleteOpen(false);
-            requestAnimationFrame(() => bulkDeleteButtonRef.current?.focus());
+            restoreFocus(bulkDeleteButtonRef);
           }}
         />
       )}

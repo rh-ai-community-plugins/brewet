@@ -16,7 +16,7 @@ import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import { base64Decode } from '../../../utils/encoding';
+import { base64Decode, decodeName } from '../../../utils/encoding';
 import { getS3Config, getMaxFileSizeBytes, getHFConfig, getProxyConfig } from '../../../utils/config';
 import { validatePath } from '../../../utils/localStorage';
 import {
@@ -27,7 +27,7 @@ import {
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
 import { sanitizeFilename } from '../../../utils/sanitize';
-import { handleS3Error } from '../../../utils/s3-errors';
+import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
 
@@ -203,6 +203,26 @@ const runContainsScan = async (
 };
 
 export default async (fastify: FastifyInstance): Promise<void> => {
+  // Name check for every route that takes one. An empty name must not reach a handler:
+  // as a prefix it would match every object of the bucket.
+  fastify.addHook('preHandler', async (req: FastifyRequest, reply: FastifyReply) => {
+    const { encodedKey } = req.params as { encodedKey?: string };
+    if (encodedKey === undefined) return;
+
+    const name = decodeName(encodedKey);
+    if (name === null) {
+      return reply
+        .code(400)
+        .send({ error: 'InvalidObjectName', message: 'A name is required, encoded as base64.' });
+    }
+    // Relative path segments, not names. Longer names such as `../` or `a/..` are ordinary.
+    if (name === '.' || name === '..') {
+      return reply
+        .code(400)
+        .send({ error: 'RelativeObjectName', message: 'Object names "." and ".." are not valid.' });
+    }
+  });
+
   const handleListRequest = async (
     req: FastifyRequest,
     reply: FastifyReply,
@@ -429,7 +449,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     },
   );
 
-  // Delete an object or all objects with given prefix (folder)
+  // Delete one object, or a folder: every object under a name that ends with "/"
   fastify.delete('/:bucketName/:encodedKey', async (req: FastifyRequest, reply: FastifyReply) => {
     const { s3Client } = getS3Config();
     const { bucketName, encodedKey } = req.params as { bucketName: string; encodedKey: string };
@@ -442,6 +462,13 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     const objectName = base64Decode(encodedKey);
 
     try {
+      // Any other name is one object. It must never be used as a prefix: "report" is also
+      // the start of "report.pdf" and "report-2025/a.txt".
+      if (!objectName.endsWith('/')) {
+        await s3Client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectName }));
+        return reply.send({ message: 'Object deleted successfully', count: 1 });
+      }
+
       const objectsToDelete: { Key: string }[] = [];
       let token: string | undefined;
 
@@ -464,21 +491,45 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       if (objectsToDelete.length === 0) {
         await s3Client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectName }));
-        return reply.send({ message: 'Object deleted successfully' });
+        return reply.send({ message: 'Successfully deleted 0 object(s)', count: 0 });
       }
 
       const batchSize = 1000;
       let totalDeleted = 0;
+      let failure: string | undefined;
 
       for (let i = 0; i < objectsToDelete.length; i += batchSize) {
         const batch = objectsToDelete.slice(i, i + batchSize);
-        await s3Client.send(
-          new DeleteObjectsCommand({
-            Bucket: bucketName,
-            Delete: { Objects: batch, Quiet: true },
-          }),
-        );
-        totalDeleted += batch.length;
+        try {
+          const { Errors = [] } = await s3Client.send(
+            new DeleteObjectsCommand({
+              Bucket: bucketName,
+              Delete: { Objects: batch, Quiet: true },
+            }),
+          );
+          totalDeleted += batch.length - Errors.length;
+          if (Errors.length > 0) {
+            failure ??= describeS3Error(Errors[0].Code);
+            req.log.error({ errors: Errors.slice(0, 10) }, 'Some objects could not be deleted');
+          }
+        } catch (error) {
+          if (totalDeleted === 0) throw error;
+          // Part of the folder is gone already: say how much, and count the rest as not deleted
+          req.log.error(error, 'Folder deletion stopped');
+          failure ??= describeS3Error((error as Error).name);
+          break;
+        }
+      }
+
+      if (failure) {
+        const total = objectsToDelete.length;
+        return reply.code(500).send({
+          error: 'DeleteIncomplete',
+          message:
+            `${totalDeleted} of ${total} objects were deleted. ` +
+            `${total - totalDeleted} could not be deleted: ${failure}.`,
+          count: totalDeleted,
+        });
       }
 
       return reply.send({
@@ -563,6 +614,11 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       let key = base64Decode(encodedKey);
       if (!key.endsWith('/')) key += '/';
+      if (key === './' || key === '../') {
+        return reply
+          .code(400)
+          .send({ error: 'RelativeObjectName', message: 'Folder names "." and ".." are not valid.' });
+      }
 
       try {
         const upload = new Upload({

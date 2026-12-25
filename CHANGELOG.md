@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deleting an S3 file no longer deletes everything whose name starts with the same characters. Deleting `report` also removed `report.pdf` and everything in `report-2025/`. **If you deleted S3 files with an earlier version, check those buckets for missing files.** For scripts that call the storage backend directly: only a name that ends with `/` now deletes a folder ([#212](https://github.com/rh-ai-community-plugins/brewet/issues/212))
+- When some files of an S3 folder cannot be deleted, the deletion is now reported as failed, with the number of files deleted and the reason, instead of as successful. The file list is refreshed after a failed deletion ([#212](https://github.com/rh-ai-community-plugins/brewet/issues/212))
+- An S3 file and a folder with the same name can now be selected separately. Selecting one also selected the other ([#212](https://github.com/rh-ai-community-plugins/brewet/issues/212))
+- Requests to the storage backend with an empty or unreadable name are now refused. Such a delete request removed everything in the bucket or PVC. The UI never sent such names. S3 files and folders can no longer be named exactly `.` or `..`. A storage location itself can no longer be deleted either ([#213](https://github.com/rh-ai-community-plugins/brewet/issues/213))
 - Moving or copying a file whose size cannot be read no longer replaces it with an empty file. That file is now reported as failed, its source is kept, and the other files are still transferred ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 - A file that changes while it is being transferred between S3 buckets no longer ends up empty or cut short at the destination: its new content is copied, or, above 5 GB, the file is reported as failed and its source is kept ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 
