@@ -177,6 +177,7 @@ it.each([true, false])(
     expect((await upload(content, { close })).status).toBe(404);
     expect((await upload(content, { close }, 'file.exe')).status).toBe(400);
   },
+  30_000, // Tens of MB: too much for the default 5 s on a busy machine
 );
 
 it('does not take an upload in progress along with its folder', async () => {

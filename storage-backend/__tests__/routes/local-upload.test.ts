@@ -269,6 +269,7 @@ it.each([true, false])(
     expect((await upload('file.exe', content, { close })).status).toBe(400);
     expect((await upload('../file.bin', content, { close })).status).toBe(403);
   },
+  30_000, // Tens of MB: too much for the default 5 s on a busy machine
 );
 
 it('lists a temporary file that a crash left behind, but not one that is in use', async () => {
