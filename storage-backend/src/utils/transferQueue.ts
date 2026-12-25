@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import pLimit from 'p-limit';
 import { getMaxConcurrentTransfers } from './config';
+import { forgetWrites, PathsBusy } from './transferPaths';
 
 export type TransferStatus = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled';
 export type TransferFileStatus = 'pending' | 'active' | 'completed' | 'failed' | 'cancelled';
@@ -16,6 +17,16 @@ export interface TransferFileJob {
   error?: string;
   /** Stands for an empty folder: there is no source object, an empty marker is written instead */
   isFolderMarker?: boolean;
+  /**
+   * Moves only. Set before the source delete is sent. From then on the destination may be the only
+   * copy, also when the outcome of the delete is an error or unknown.
+   */
+  sourceRemoval?: 'started' | 'done' | 'failed';
+  /**
+   * Set when cleanup must leave the destination alone: another job moved a file there ('keep'), or
+   * there is nothing of this job (any more) to delete ('done')
+   */
+  cleanup?: 'keep' | 'done';
 }
 
 export interface TransferProgress {
@@ -31,6 +42,8 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
+  /** Tells the dialog that cleanup never deletes a moved file. Older versions do not send it. */
+  cleanupKeepsMovedFiles: true;
 }
 
 export interface TransferJobDestination {
@@ -74,12 +87,15 @@ export class TransferQueue extends EventEmitter {
 
   private evictExpiredJobs(): void {
     const now = Date.now();
+    const forgotten = new Set<TransferFileJob>();
     for (const [id, job] of this.jobs) {
       if (job.completedAt && now - job.completedAt > JOB_TTL_MS) {
         this.jobs.delete(id);
         this.lastEmitTime.delete(id);
+        job.files.forEach((file) => forgotten.add(file));
       }
     }
+    if (forgotten.size > 0) forgetWrites(forgotten);
   }
 
   getLimiter(): ReturnType<typeof pLimit> {
@@ -131,6 +147,8 @@ export class TransferQueue extends EventEmitter {
     job.completedAt = Date.now();
 
     for (const file of job.files) {
+      // A source delete that was already sent cannot be cancelled; processFiles records its outcome
+      if (file.sourceRemoval) continue;
       if (file.status === 'pending' || file.status === 'active') {
         file.status = 'cancelled';
         file.error = 'Cancelled by user';
@@ -156,48 +174,19 @@ export class TransferQueue extends EventEmitter {
     job.status = 'active';
     this.emitProgress(job.id, true);
 
-    const promises = job.files.map((file) =>
-      this.limiter(async () => {
-        // Already failed before queueing (its size could not be read): never run it
-        if (file.status === 'failed') return;
+    const { signal } = job.abortController;
+    const aborted = new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
 
-        if (job.abortController.signal.aborted) {
-          if (file.status === 'pending') {
-            file.status = 'cancelled';
-            file.error = 'Cancelled by user';
-          }
-          return;
-        }
-
-        file.status = 'active';
-        this.emitProgress(job.id);
-
-        try {
-          await executor(file, job.abortController.signal, (loaded: number) => {
-            file.loaded = loaded;
-            this.emitProgress(job.id);
-          });
-
-          if (job.abortController.signal.aborted) {
-            file.status = 'cancelled';
-            file.error = 'Cancelled by user';
-          } else {
-            file.status = 'completed';
-            file.loaded = file.size;
-          }
-        } catch (err: unknown) {
-          if (job.abortController.signal.aborted) {
-            file.status = 'cancelled';
-            file.error = 'Cancelled by user';
-          } else {
-            file.status = 'failed';
-            file.error = err instanceof Error ? err.message : 'Unknown error';
-          }
-        }
-
-        this.emitProgress(job.id);
-      }),
-    );
+    const promises = job.files.map(async (file) => {
+      for (;;) {
+        // A file whose path is in use gives its place in the queue to others while it waits
+        const busy = await this.limiter(() => this.processFile(job, file, executor));
+        if (!busy) return;
+        await Promise.race([busy.free, aborted]);
+      }
+    });
 
     await Promise.allSettled(promises);
 
@@ -209,6 +198,58 @@ export class TransferQueue extends EventEmitter {
 
     this.emitProgress(job.id, true);
     this.lastEmitTime.delete(job.id);
+  }
+
+  /** @returns When to try again, if another transfer is using the file */
+  private async processFile(
+    job: TransferJob,
+    file: TransferFileJob,
+    executor: TransferExecutor,
+  ): Promise<{ free: Promise<unknown> } | undefined> {
+    const { signal } = job.abortController;
+
+    // Already failed before queueing (its size could not be read): never run it
+    if (file.status === 'failed') return undefined;
+
+    if (signal.aborted) {
+      if (file.status === 'pending') {
+        file.status = 'cancelled';
+        file.error = 'Cancelled by user';
+      }
+      return undefined;
+    }
+
+    file.status = 'active';
+    this.emitProgress(job.id);
+
+    try {
+      await executor(file, signal, (loaded: number) => {
+        file.loaded = loaded;
+        this.emitProgress(job.id);
+      });
+
+      if (signal.aborted && !file.sourceRemoval) {
+        file.status = 'cancelled';
+        file.error = 'Cancelled by user';
+      } else {
+        file.status = 'completed';
+        file.loaded = file.size;
+      }
+    } catch (err: unknown) {
+      if (signal.aborted && !file.sourceRemoval) {
+        file.status = 'cancelled';
+        file.error = 'Cancelled by user';
+      } else if (err instanceof PathsBusy) {
+        file.status = 'pending';
+        return { free: err.free };
+      } else {
+        file.status = 'failed';
+        file.error = err instanceof Error ? err.message : 'Unknown error';
+      }
+    }
+
+    this.emitProgress(job.id);
+    return undefined;
   }
 
   private emitProgress(jobId: string, force = false): void {
@@ -246,6 +287,7 @@ export class TransferQueue extends EventEmitter {
       currentFile: activeFile?.sourcePath,
       error,
       files: job.files,
+      cleanupKeepsMovedFiles: true,
     };
   }
 }

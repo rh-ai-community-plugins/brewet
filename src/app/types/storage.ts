@@ -164,6 +164,8 @@ export interface TransferFileJob {
   loaded: number;
   uploadLoaded?: number;
   error?: string;
+  /** Moves only: the source delete was sent ('started'), confirmed ('done') or not confirmed ('failed') */
+  sourceRemoval?: 'started' | 'done' | 'failed';
 }
 
 export interface TransferProgress {
@@ -179,4 +181,6 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
+  /** Missing when the project runs an older storage backend, whose cleanup deletes moved files */
+  cleanupKeepsMovedFiles?: boolean;
 }
