@@ -764,7 +764,10 @@ describe('StorageBrowser', () => {
       capturedTransferSelectedFiles = null;
     });
 
-    it('should no longer list or select files that a cancelled move took away', async () => {
+    it.each([
+      'transfer:cancelled',
+      'transfer:failed',
+    ] as const)('should no longer list or select files that a move took away: %s', async (event) => {
       setupMocks({ locationId: 'my-bucket' });
       render(<StorageBrowser />);
       expect(await screen.findByText('readme.txt')).toBeInTheDocument();
@@ -772,7 +775,7 @@ describe('StorageBrowser', () => {
       expect(await screen.findByText(/3 items selected/)).toBeInTheDocument();
 
       mockStorageService.listFiles.mockResolvedValue({ ...mockFileResponse, files: mockFileResponse.files.slice(2) });
-      act(() => transferEmitter.emit('transfer:cancelled', { jobId: 'j' }));
+      act(() => transferEmitter.emit(event, { jobId: 'j' }));
 
       await waitFor(() => expect(screen.queryByText('readme.txt')).not.toBeInTheDocument());
       expect(screen.getByText('data.csv')).toBeInTheDocument();

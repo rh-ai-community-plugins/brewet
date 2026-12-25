@@ -237,7 +237,11 @@ export function useFileList({
       loadFilesRef.current?.();
     };
     transferEmitter.on('transfer:cancelled', handler);
-    return () => transferEmitter.off('transfer:cancelled', handler);
+    transferEmitter.on('transfer:failed', handler);
+    return () => {
+      transferEmitter.off('transfer:cancelled', handler);
+      transferEmitter.off('transfer:failed', handler);
+    };
   }, []);
 
   const displayFiles = useMemo(() => {

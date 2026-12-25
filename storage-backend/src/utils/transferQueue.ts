@@ -76,6 +76,16 @@ export type TransferExecutor = (
 
 let jobCounter = 0;
 
+const MAX_LISTED_ERRORS = 5;
+
+/** The first few errors and a count; every file has its own in `files`. */
+function summarizeErrors(failedFiles: TransferFileJob[]): string {
+  const errors = failedFiles.map((f) => f.error).filter(Boolean);
+  const more = errors.length - MAX_LISTED_ERRORS;
+  const listed = errors.slice(0, MAX_LISTED_ERRORS).join('; ');
+  return (more > 0 ? `${listed}; and ${more} more` : listed) || 'Transfer failed';
+}
+
 const JOB_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 export class TransferQueue extends EventEmitter {
@@ -277,9 +287,7 @@ export class TransferQueue extends EventEmitter {
   private buildProgress(job: TransferJob): TransferProgress {
     const activeFile = job.files.find((f) => f.status === 'active');
     const failedFiles = job.files.filter((f) => f.status === 'failed');
-    const error = job.status === 'failed'
-      ? failedFiles.map((f) => f.error).filter(Boolean).join('; ') || 'Transfer failed'
-      : undefined;
+    const error = job.status === 'failed' ? summarizeErrors(failedFiles) : undefined;
     return {
       jobId: job.id,
       status: job.status,

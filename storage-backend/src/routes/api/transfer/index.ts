@@ -119,7 +119,26 @@ function plainReason(failure: StorageFailure): string | undefined {
   const httpStatus = $metadata?.httpStatusCode;
   if (isMissing(failure)) return 'the file was not found';
   if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
+  if (code === 'ENOTEMPTY') return 'the folder is not empty';
   return undefined;
+}
+
+/** A folder that cannot be listed enters the job as one failed file, so that the others go through. */
+function unreadableFolder(sourcePath: string, destinationPath: string, err: unknown): TransferFileJob {
+  const failure = err as StorageFailure;
+  const cause = failure.code ?? failure.$metadata?.httpStatusCode ?? failure.name;
+  console.warn(`Listing failed for ${JSON.stringify(sourcePath)}: ${cause}`);
+
+  const reason = isMissing(failure) ? 'it was not found' : plainReason(failure) ?? 'it could not be read';
+  return {
+    sourcePath,
+    destinationPath,
+    size: 0,
+    status: 'failed',
+    loaded: 0,
+    error: `Folder "${sourcePath}" was not transferred: ${reason}`,
+    isFolderMarker: true,
+  };
 }
 
 /** Turns a failed size lookup into a message that is safe to show; the cause is only logged. */
@@ -191,6 +210,8 @@ function createFileJob(
     : { ...job, size: lookup.size };
 }
 
+class TooManyFiles extends Error {}
+
 /** A transfer that is refused as a whole, with a message for the user */
 class RefusedTransfer extends Error {}
 
@@ -244,27 +265,32 @@ async function expandS3Folder(
   /** Only needed when there is nothing else in the folder */
   const markers: TransferFileJob[] = [];
 
-  for await (const { key, lookup } of listS3DirectoryRecursive(bucketName, prefix)) {
-    const relPath = key.substring(prefix.length);
-    const target = path.posix.join(destination, relPath);
-    const isEmpty = 'size' in lookup && lookup.size === 0;
+  try {
+    for await (const { key, lookup } of listS3DirectoryRecursive(bucketName, prefix)) {
+      const relPath = key.substring(prefix.length);
+      const target = path.posix.join(destination, relPath);
+      const isEmpty = 'size' in lookup && lookup.size === 0;
 
-    if (isEmpty && path.posix.basename(key) === '.s3keep' && !key.endsWith('/')) {
-      markers.push(folderMarker(key, path.posix.dirname(target), destType));
-    } else if (isEmpty && !relPath) {
-      markers.push(folderMarker(key, destination, destType));
-    } else if (destType === 'local' && key.endsWith('/')) {
-      files.push(
-        isEmpty
-          ? folderMarker(key, target.replace(/\/$/, ''), destType)
-          : createFileJob(key, target, { error: `"${key}" was not transferred: a PVC cannot hold a file with this name` }),
-      );
-    } else if (relPath) {
-      files.push(createFileJob(key, target, lookup));
+      if (isEmpty && path.posix.basename(key) === '.s3keep' && !key.endsWith('/')) {
+        markers.push(folderMarker(key, path.posix.dirname(target), destType));
+      } else if (isEmpty && !relPath) {
+        markers.push(folderMarker(key, destination, destType));
+      } else if (destType === 'local' && key.endsWith('/')) {
+        files.push(
+          isEmpty
+            ? folderMarker(key, target.replace(/\/$/, ''), destType)
+            : createFileJob(key, target, { error: `"${key}" was not transferred: a PVC cannot hold a file with this name` }),
+        );
+      } else if (relPath) {
+        files.push(createFileJob(key, target, lookup));
+      }
+      if (files.length + markers.length > MAX_EXPANDED_FILES) {
+        throw new TooManyFiles(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
+      }
     }
-    if (files.length + markers.length > MAX_EXPANDED_FILES) {
-      throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
-    }
+  } catch (err: unknown) {
+    if (err instanceof TooManyFiles) throw err;
+    return [...files, unreadableFolder(prefix, destination, err)];
   }
 
   if (files.length > 0) return files;
@@ -281,7 +307,13 @@ async function expandLocalFolder(
   const emptyFolders: TransferFileJob[] = [];
 
   async function recurse(current: string, currentDestination: string): Promise<void> {
-    const entries = await fs.readdir(await resolveLocalPath(locationId, current || '.'), { withFileTypes: true });
+    let entries;
+    try {
+      entries = await fs.readdir(await resolveLocalPath(locationId, current || '.'), { withFileTypes: true });
+    } catch (err: unknown) {
+      files.push(unreadableFolder(`${current}/`, currentDestination, err));
+      return;
+    }
     if (entries.length === 0) emptyFolders.push(folderMarker(`${current}/`, currentDestination, destType));
 
     for (const entry of entries) {
@@ -292,7 +324,7 @@ async function expandLocalFolder(
         await recurse(child, childDestination);
       } else if (entry.isFile() && !isUploadTempFile(entry.name)) {
         if (files.length >= MAX_EXPANDED_FILES) {
-          throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
+          throw new TooManyFiles(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }
         files.push(createFileJob(child, childDestination, await lookupLocalSize(locationId, child)));
       }
@@ -351,8 +383,14 @@ async function expandItemsToFiles(
     if (item.type === 'directory') {
       const folder = folderPath(itemPath);
       const result = folderPath(path.posix.join(destination.path, item.path));
-      if (await isInsideItself({ ...source, path: folder }, { ...destination, path: result })) {
-        throw new RefusedTransfer(`"${item.path}" cannot be moved or copied into itself or one of its subfolders`);
+      try {
+        if (await isInsideItself({ ...source, path: folder }, { ...destination, path: result })) {
+          throw new RefusedTransfer(`"${item.path}" cannot be moved or copied into itself or one of its subfolders`);
+        }
+      } catch (err: unknown) {
+        if (err instanceof RefusedTransfer) throw err;
+        files.push(unreadableFolder(`${folder}/`, item.path, err));
+        continue;
       }
 
       const expanded =

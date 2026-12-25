@@ -2,6 +2,7 @@ type TransferEventMap = {
   'transfer:started': { jobId: string; destination: string };
   'transfer:completed': { jobId: string; destination: string };
   'transfer:cancelled': { jobId: string };
+  'transfer:failed': { jobId: string };
 };
 
 type EventHandler<T> = (data: T) => void;

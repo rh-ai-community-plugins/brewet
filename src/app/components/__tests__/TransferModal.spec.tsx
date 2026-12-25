@@ -577,6 +577,13 @@ describe('TransferModal', () => {
         ).toBeInTheDocument();
       });
 
+      it('should give the reason of a failed file, and not claim that it is still at the source', async () => {
+        const gone = file('gone.txt', { status: 'failed', error: '"gone.txt" was not transferred: the file was not found' });
+        await cancel(cancelledWith([gone, notMoved]));
+        await waitFor(() => expect(names('Not moved')).toEqual([gone.error, 'kept.txt']));
+        expect(screen.queryByText(/still at the source/)).not.toBeInTheDocument();
+      });
+
       it.each([
         ['reports it', () => Promise.resolve({ cleaned: 1, errors: 0, remaining: 1, jobId: 'job-x' })],
         ['of an older version reports it', () => Promise.resolve({ cleaned: 1, errors: 1, jobId: 'job-x' })],
@@ -595,6 +602,55 @@ describe('TransferModal', () => {
         expect(emit).not.toHaveBeenCalledWith('transfer:cancelled', expect.anything());
         await act(async () => finish(cancelledWith([moved])));
         expect(emit).toHaveBeenCalledWith('transfer:cancelled', { jobId: 'job-x' });
+      });
+    });
+
+    describe('at the end', () => {
+      async function end(progress: Partial<TransferProgress>) {
+        mockService.checkConflicts.mockResolvedValue({ conflicts: [], nonConflicting: [] });
+        mockService.initiateTransfer.mockResolvedValue({
+          jobId: 'job-e', sseUrl: '/api/transfer/progress/job-e', fileCount: 3, totalSize: 100,
+        });
+        mockService.getTransferSseUrl.mockReturnValue('/progress/job-e');
+        const mockES = setupEventSourceMock();
+        jest.mocked(transferEmitter.emit).mockClear();
+
+        render(<TransferModal {...defaultProps} />);
+        await userEvent.click(screen.getByText('Select destination...'));
+        await userEvent.click(screen.getByText('dest-bucket'));
+        await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+        await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
+        await act(async () => {
+          mockES.addEventListener.mock.calls[0][1]({
+            data: JSON.stringify({
+              jobId: 'job-e', type: 'cross-storage', totalFiles: 3, completedFiles: 1, failedFiles: 2, cancelledFiles: 0,
+              totalBytes: 100, loadedBytes: 50, files: [], ...progress,
+            }),
+          });
+        });
+      }
+      const failed = (name: string) => ({
+        sourcePath: name, destinationPath: name, size: 1, loaded: 0, status: 'failed' as const, error: `"${name}" failed`,
+      });
+
+      it('should refresh the list, and show what failed, when only some files were transferred', async () => {
+        await end({ status: 'failed', error: 'first; second', files: [failed('a'), failed('b')] });
+        expect(transferEmitter.emit).toHaveBeenCalledWith('transfer:failed', { jobId: 'job-e' });
+        expect(screen.getByText('Some files were not transferred', { exact: false })).toBeInTheDocument();
+        expect(screen.getByText('1 of 3 files completed, 2 failed.')).toBeInTheDocument();
+        const list = within(screen.getByRole('region', { name: 'Failed' })).getAllByRole('listitem');
+        expect(list.map((item) => item.textContent)).toEqual(['"a" failed', '"b" failed']);
+      });
+
+      it('should cut the very long message of an older storage backend', async () => {
+        await end({ status: 'failed', error: 'x'.repeat(52_000) });
+        expect(screen.getByText(/^x+\.\.\.$/).textContent!.length).toBeLessThan(2100);
+      });
+
+      it('should not count skipped files as transferred', async () => {
+        const done = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' as const };
+        await end({ status: 'completed', completedFiles: 3, failedFiles: 0, files: [done, done, { ...done, result: 'skipped' }] });
+        expect(screen.getByText(/2 files transferred successfully/)).toHaveTextContent('1 file skipped');
       });
     });
 

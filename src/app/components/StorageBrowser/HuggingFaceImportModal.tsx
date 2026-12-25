@@ -228,7 +228,9 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
             if (data.status === 'completed') {
               onComplete();
             } else {
-              transferEmitter.emit('transfer:cancelled', { jobId: data.jobId });
+              transferEmitter.emit(data.status === 'failed' ? 'transfer:failed' : 'transfer:cancelled', {
+                jobId: data.jobId,
+              });
             }
           }
         } catch {

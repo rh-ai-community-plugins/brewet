@@ -54,6 +54,11 @@ interface TransferModalProps {
 
 const MAX_LISTED_FILES = 100;
 
+const MAX_MESSAGE_LENGTH = 2000;
+
+const limitText = (text: string) =>
+  text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}...` : text;
+
 const fileCount = (n: number) => `${n} file${n !== 1 ? 's' : ''}`;
 
 /** What a cancelled move did to its files */
@@ -62,6 +67,9 @@ const groupMovedFiles = (files: TransferFileJob[]) => ({
   unconfirmed: files.filter((f) => f.sourceRemoval && f.sourceRemoval !== 'done'),
   notMoved: files.filter((f) => !f.sourceRemoval),
 });
+
+/** The reason of a failed file contains its name */
+const describeFile = (f: TransferFileJob) => (f.status === 'failed' && f.error) || f.destinationPath;
 
 const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ title, files }) =>
   files.length > 0 ? (
@@ -73,7 +81,7 @@ const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ titl
       <div className="transfer-modal__conflict-list" role="region" aria-label={title} tabIndex={0}>
         <List>
           {files.slice(0, MAX_LISTED_FILES).map((f, i) => (
-            <ListItem key={i}>{f.destinationPath}</ListItem>
+            <ListItem key={i}>{describeFile(f)}</ListItem>
           ))}
           {files.length > MAX_LISTED_FILES && <ListItem>and {files.length - MAX_LISTED_FILES} more</ListItem>}
         </List>
@@ -274,6 +282,8 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 onComplete();
               } else if (data.status === 'cancelled') {
                 cleanUpCancelled(data);
+              } else {
+                transferEmitter.emit('transfer:failed', { jobId: result.jobId });
               }
             }
           } catch {
@@ -301,6 +311,8 @@ const TransferModal: React.FC<TransferModalProps> = ({
                     onComplete();
                   } else if (status.status === 'cancelled') {
                     cleanUpCancelled(status);
+                  } else {
+                    transferEmitter.emit('transfer:failed', { jobId: result.jobId });
                   }
                 } else {
                   schedulePoll();
@@ -642,6 +654,11 @@ const TransferModal: React.FC<TransferModalProps> = ({
     </>
   );
 
+  const skippedFiles = useMemo(
+    () => (progress?.files ?? []).filter((f) => f.result === 'skipped' && f.status === 'completed').length,
+    [progress],
+  );
+
   const cancelledFiles = useMemo(() => groupMovedFiles(progress?.files ?? []), [progress]);
 
   const renderCancelled = ({ completedFiles, totalFiles, files }: TransferProgress) => {
@@ -747,14 +764,26 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'completed' && (
               <Alert variant="success" title="Transfer completed" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} file{progress.completedFiles !== 1 ? 's' : ''} transferred
-                successfully ({formatBytes(progress.loadedBytes)}).
+                {fileCount(progress.completedFiles - skippedFiles)} transferred successfully (
+                {formatBytes(progress.loadedBytes)}).
+                {skippedFiles > 0 && ` ${fileCount(skippedFiles)} skipped, because the name was already taken.`}
               </Alert>
             )}
 
             {progress.status === 'failed' && (
-              <Alert variant="danger" title="Transfer failed" isInline className="pf-v6-u-mt-md">
-                {progress.error ?? 'The transfer encountered an error.'}
+              <Alert
+                variant="danger"
+                title={progress.completedFiles > 0 ? 'Some files were not transferred' : 'Transfer failed'}
+                isInline
+                className="pf-v6-u-mt-md"
+              >
+                {progress.completedFiles > 0 && (
+                  <p>
+                    {progress.completedFiles} of {progress.totalFiles} files completed, {progress.failedFiles} failed.
+                  </p>
+                )}
+                {/* An older storage backend does not limit the length */}
+                <p>{limitText(progress.error ?? 'The transfer encountered an error.')}</p>
               </Alert>
             )}
 
@@ -767,6 +796,9 @@ const TransferModal: React.FC<TransferModalProps> = ({
         )}
 
         {/* Outside the live region, which would read out every name */}
+        {progress?.status === 'failed' && progress.failedFiles > 1 && (
+          <FileNames title="Failed" files={progress.files.filter((f) => f.status === 'failed')} />
+        )}
         {progress?.status === 'cancelled' && deleteSource && cleanupState !== 'unsupported' && (
           <>
             <FileNames title="Moved" files={cancelledFiles.moved} />
