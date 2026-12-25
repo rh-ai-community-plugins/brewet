@@ -190,6 +190,8 @@ The preview modal includes a **Download** button in the footer.
 
 Click the trash icon on a file or folder row. A confirmation modal requires you to type the exact name of the item before the delete button becomes active. For folders, a warning notes that all contents will be permanently deleted.
 
+Deleting a file removes only that file. If some files of a folder cannot be deleted, for example because access is denied, an error shows how many were deleted and why the rest were not.
+
 ### Multi-select and bulk actions
 
 Use the checkboxes in the leftmost column to select multiple files. A select-all checkbox in the header toggles all items on the current page. When items are selected, a bulk action bar appears with:

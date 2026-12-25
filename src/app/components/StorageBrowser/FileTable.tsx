@@ -20,6 +20,7 @@ import {
 } from '@patternfly/react-icons';
 import { isPreviewable, getFileType } from './DocumentRenderer';
 import { formatBytes } from '~/app/utils/format';
+import { selectionKey } from './selectionKey';
 import type { FileInfo } from '~/app/types/storage';
 
 interface FileTableProps {
@@ -63,7 +64,7 @@ const FileTable: React.FC<FileTableProps> = ({
               select={{
                 onSelect: (_event, isSelected) => {
                   if (isSelected) {
-                    onSelectFiles(new Set(files.map((f) => f.name)));
+                    onSelectFiles(new Set(files.map(selectionKey)));
                   } else {
                     onSelectFiles(new Set());
                   }
@@ -94,7 +95,7 @@ const FileTable: React.FC<FileTableProps> = ({
               const canPreview = fileType != null && isPreviewable(fileType);
               return (
               <Tr
-                key={file.name}
+                key={selectionKey(file)}
                 isClickable={file.isDirectory || canPreview}
                 onRowClick={
                   file.isDirectory
@@ -111,13 +112,13 @@ const FileTable: React.FC<FileTableProps> = ({
                     onSelect: (_event, isSelected) => {
                       const next = new Set(selectedFiles);
                       if (isSelected) {
-                        next.add(file.name);
+                        next.add(selectionKey(file));
                       } else {
-                        next.delete(file.name);
+                        next.delete(selectionKey(file));
                       }
                       onSelectFiles(next);
                     },
-                    isSelected: selectedFiles.has(file.name),
+                    isSelected: selectedFiles.has(selectionKey(file)),
                   }}
                 />
                 <Td dataLabel="Name">

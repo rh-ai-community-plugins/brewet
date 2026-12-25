@@ -30,6 +30,7 @@ import LocationToolbar from './LocationToolbar';
 import StorageBrowserToolbar from './StorageBrowserToolbar';
 import { useStorageLocations, LOCATION_STORAGE_KEY } from './useStorageLocations';
 import { useFileList } from './useFileList';
+import { selectionKey } from './selectionKey';
 import type { FileInfo } from '~/app/types/storage';
 import './StorageBrowser.css';
 
@@ -104,7 +105,7 @@ const StorageBrowser: React.FC = () => {
   const uploadButtonRef = useRef<HTMLButtonElement>(null);
 
   const selectedFileInfos = useMemo(
-    () => files.filter((f) => selectedFiles.has(f.name)),
+    () => files.filter((f) => selectedFiles.has(selectionKey(f))),
     [files, selectedFiles],
   );
 
@@ -178,10 +179,17 @@ const StorageBrowser: React.FC = () => {
   const handleDelete = useCallback(async () => {
     if (!selectedProject || !selectedLocation || !deleteTarget) return;
 
-    const filePath = currentPath
-      ? `${currentPath}${deleteTarget.name}${deleteTarget.isDirectory ? '/' : ''}`
-      : `${deleteTarget.name}${deleteTarget.isDirectory ? '/' : ''}`;
-    await storageService.deleteFile(selectedProject, selectedLocation, filePath);
+    try {
+      await storageService.deleteFile(
+        selectedProject,
+        selectedLocation,
+        `${currentPath}${selectionKey(deleteTarget)}`,
+      );
+    } catch (err) {
+      // Part of a folder may be gone
+      reloadFiles();
+      throw err;
+    }
     setDeleteTarget(null);
     reloadFiles();
     requestAnimationFrame(() => deleteTriggerRef.current?.focus());
@@ -192,28 +200,27 @@ const StorageBrowser: React.FC = () => {
     if (!selectedProject || !selectedLocation || selectedFiles.size === 0) return;
 
     const errors: string[] = [];
-    const fileMap = new Map(files.map((f) => [f.name, f]));
-    for (const fileName of selectedFiles) {
-      const file = fileMap.get(fileName);
-      if (!file) continue;
+    const failed = new Set<string>();
+    for (const key of selectedFiles) {
       try {
-        const filePath = currentPath
-          ? `${currentPath}${file.name}${file.isDirectory ? '/' : ''}`
-          : `${file.name}${file.isDirectory ? '/' : ''}`;
-        await storageService.deleteFile(selectedProject, selectedLocation, filePath);
+        await storageService.deleteFile(selectedProject, selectedLocation, `${currentPath}${key}`);
       } catch (err) {
-        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Failed'}`);
+        failed.add(key);
+        errors.push(`${key}: ${err instanceof Error ? err.message : 'Failed'}`);
       }
     }
 
     if (errors.length > 0) {
+      // The rest is gone, and part of a folder may be too
+      setSelectedFiles(failed);
+      reloadFiles();
       throw new Error(`Failed to delete ${errors.length} item(s): ${errors.join('; ')}`);
     }
     setIsBulkDeleteOpen(false);
     setSelectedFiles(new Set());
     requestAnimationFrame(() => bulkDeleteButtonRef.current?.focus());
     reloadFiles();
-  }, [selectedProject, selectedLocation, selectedFiles, files, currentPath, setSelectedFiles, reloadFiles]);
+  }, [selectedProject, selectedLocation, selectedFiles, currentPath, setSelectedFiles, reloadFiles]);
 
   // Create folder
   const handleCreateFolder = useCallback(async (folderName: string) => {
@@ -426,7 +433,6 @@ const StorageBrowser: React.FC = () => {
       {isBulkDeleteOpen && (
         <BulkDeleteConfirmationModal
           selectedFiles={selectedFiles}
-          sortedFiles={sortedFiles}
           onConfirm={handleBulkDelete}
           onClose={() => {
             setIsBulkDeleteOpen(false);

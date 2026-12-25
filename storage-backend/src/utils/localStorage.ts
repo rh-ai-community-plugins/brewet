@@ -47,6 +47,13 @@ export class NotFoundError extends Error {
   }
 }
 
+export class ProtectedPathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProtectedPathError';
+  }
+}
+
 export async function validatePath(locationId: string, relativePath = ''): Promise<string> {
   // 1. Parse location index from ID
   const match = locationId.match(/^local-(\d+)$/);
@@ -296,7 +303,22 @@ export async function createDirectory(absolutePath: string): Promise<void> {
   }
 }
 
+/** Whether a path is a storage location, or a directory that holds one */
+async function holdsStorageLocation(absolutePath: string): Promise<boolean> {
+  const target = path.resolve(absolutePath);
+  for (const location of getLocalStoragePaths()) {
+    const root = await fs.realpath(location).catch(() => path.resolve(location));
+    if (root === target || root.startsWith(target + path.sep)) return true;
+  }
+  return false;
+}
+
+/** @param absolutePath - Path returned by `validatePath`, so with its symlinks resolved */
 export async function deleteFileOrDirectory(absolutePath: string): Promise<number> {
+  if (await holdsStorageLocation(absolutePath)) {
+    throw new ProtectedPathError('A storage location cannot be deleted.');
+  }
+
   try {
     const stats = await fs.stat(absolutePath);
 

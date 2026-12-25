@@ -11,18 +11,15 @@ import {
   Alert,
   Content,
 } from '@patternfly/react-core';
-import type { FileInfo } from '~/app/types/storage';
 
 interface BulkDeleteConfirmationModalProps {
   selectedFiles: Set<string>;
-  sortedFiles: FileInfo[];
   onConfirm: () => Promise<void>;
   onClose: () => void;
 }
 
 const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = ({
   selectedFiles,
-  sortedFiles,
   onConfirm,
   onClose,
 }) => {
@@ -30,7 +27,9 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [confirmText, setConfirmText] = useState('');
 
-  const confirmTarget = selectedFiles.size === 1 ? [...selectedFiles][0] : 'confirm';
+  // A folder is selected as "name/"
+  const folderSelected = [...selectedFiles].some((key) => key.endsWith('/'));
+  const confirmTarget = selectedFiles.size === 1 ? [...selectedFiles][0].replace(/\/$/, '') : 'confirm';
 
   const handleDelete = async () => {
     setIsDeleting(true);
@@ -44,7 +43,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
   };
 
   const title = selectedFiles.size === 1
-    ? (() => { const f = sortedFiles.find((sf) => selectedFiles.has(sf.name)); return `Delete ${f?.isDirectory ? 'Folder' : 'File'}`; })()
+    ? `Delete ${folderSelected ? 'Folder' : 'File'}`
     : 'Delete Selected Items';
 
   return (
@@ -56,7 +55,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
     >
       <ModalHeader title={title} />
       <ModalBody>
-        {sortedFiles.some((f) => f.isDirectory && selectedFiles.has(f.name)) && (
+        {folderSelected && (
           <Alert
             variant="warning"
             title="Recursive deletion"
@@ -71,7 +70,7 @@ const BulkDeleteConfirmationModal: React.FC<BulkDeleteConfirmationModalProps> = 
         )}
         <Content className="pf-v6-u-mb-md">
           {selectedFiles.size === 1 ? (
-            <>Are you sure you want to delete <strong>{[...selectedFiles][0]}</strong>? This action cannot be undone.</>
+            <>Are you sure you want to delete <strong>{confirmTarget}</strong>? This action cannot be undone.</>
           ) : (
             <>Are you sure you want to delete <strong>{selectedFiles.size}</strong> selected items? This action cannot be undone.</>
           )}

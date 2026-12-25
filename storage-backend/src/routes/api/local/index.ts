@@ -3,7 +3,7 @@ import { promises as fs, createWriteStream, ReadStream } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { Transform } from 'stream';
-import { base64Decode } from '../../../utils/encoding';
+import { base64Decode, decodeName } from '../../../utils/encoding';
 import { sanitizeFilename } from '../../../utils/sanitize';
 import {
   validatePath,
@@ -18,6 +18,7 @@ import {
   NotFoundError,
   PermissionError,
   StorageError,
+  ProtectedPathError,
 } from '../../../utils/localStorage';
 import { getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
@@ -25,6 +26,9 @@ import { validateFileType } from '../../../utils/fileValidation';
 function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof SecurityError) {
     return reply.code(403).send({ error: 'Forbidden', message: error.message });
+  }
+  if (error instanceof ProtectedPathError) {
+    return reply.code(400).send({ error: 'Bad Request', message: error.message });
   }
   if (error instanceof NotFoundError) {
     return reply.code(404).send({ error: 'Not Found', message: error.message });
@@ -51,6 +55,19 @@ function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
 }
 
 export default async (fastify: FastifyInstance): Promise<void> => {
+  // A path that is not base64 would be read as the root of the location.
+  // Only a listing may leave the path empty, which means the root.
+  fastify.addHook('preHandler', async (req: FastifyRequest, reply: FastifyReply) => {
+    const encodedPath = (req.params as { '*'?: string })['*'];
+    if (encodedPath === undefined) return;
+
+    const isListing =
+      (req.method === 'GET' || req.method === 'HEAD') && !!req.routeOptions.url?.includes('/files/');
+    if (decodeName(encodedPath) === null && !(encodedPath === '' && isListing)) {
+      return reply.code(400).send({ error: 'Bad Request', message: 'A name is required, encoded as base64.' });
+    }
+  });
+
   // List configured storage locations with availability status
   fastify.get('/locations', async (req: FastifyRequest) => {
     const allLocations = await getStorageLocations(req.log);
