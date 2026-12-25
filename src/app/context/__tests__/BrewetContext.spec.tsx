@@ -522,7 +522,7 @@ describe('BrewetContext', () => {
   it.each([
     ['sends the saved NO_PROXY', { NO_PROXY: btoa('.example.com') }, { httpProxy: '', httpsProxy: '', noProxy: '.example.com' }],
     ['sends an emptied NO_PROXY', { NO_PROXY: '' }, { httpProxy: '', httpsProxy: '', noProxy: '' }],
-    ['leaves NO_PROXY alone if the secret has none', {}, { httpProxy: '', httpsProxy: '' }],
+    ['leaves NO_PROXY alone if the secret has none', { HTTP_PROXY: btoa('http://proxy:8080') }, { httpProxy: 'http://proxy:8080', httpsProxy: '' }],
   ])('when Brewet is running, %s to the backend', async (_name, data, expected) => {
     const sent: Record<string, unknown>[] = [];
     global.fetch = jest.fn().mockImplementation((url: string, init?: RequestInit) => {

@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import {
   Button,
   List,
@@ -20,9 +20,19 @@ import { useDataConnections } from '~/app/hooks/useDataConnections';
 import { usePVCs } from '~/app/hooks/usePVCs';
 import { useBrewetContainer, CreateResourceResult } from '~/app/hooks/useBrewetContainer';
 import { storageService } from '~/app/services/storageService';
-import { DataConnection, PvcMount, ContainerConfig, ContainerSettings } from '~/app/types/k8s';
+import {
+  DataConnection,
+  PersistentVolumeClaim,
+  PvcMount,
+  ContainerConfig,
+  ContainerSettings,
+  ContainerUpdate,
+} from '~/app/types/k8s';
+import { applySettings } from '~/app/utils/applySettings';
+import { findDataConnection, findOtherSecrets, managedMounts } from '~/app/utils/deploymentUpdate';
 import { validateMountPath } from '~/app/utils/k8sResources';
 import { isValidProxy } from '~/app/utils/proxy';
+import { LoadError } from '~/app/components/LoadError';
 import { DataConnectionStep } from '~/app/components/ContainerWizard/DataConnectionStep';
 import { PvcSelectionStep } from '~/app/components/ContainerWizard/PvcSelectionStep';
 import { ConfigurationStep } from '~/app/components/ContainerWizard/ConfigurationStep';
@@ -33,13 +43,19 @@ interface ContainerWizardProps {
   isEditMode?: boolean;
 }
 
-export const ContainerWizard: React.FC<ContainerWizardProps> = ({
+/** Starts again when the project changes, so that no value of one project is saved in another */
+export const ContainerWizard: React.FC<ContainerWizardProps> = (props) => {
+  const { selectedProject } = useBrewetContext();
+  return <WizardForProject key={selectedProject} {...props} />;
+};
+
+const WizardForProject: React.FC<ContainerWizardProps> = ({
   onClose,
   isEditMode = false,
 }) => {
-  const { selectedProject, containerInfo, containerStatus } = useBrewetContext();
-  const { dataConnections, loading: dcLoading, error: dcError } = useDataConnections(selectedProject);
-  const { pvcs, loading: pvcLoading, error: pvcError } = usePVCs(selectedProject);
+  const { selectedProject, containerInfo, containerStatus, refreshContainerStatus } = useBrewetContext();
+  const { dataConnections, loading: dcLoading, error: dcError, refresh: refreshDataConnections } = useDataConnections(selectedProject);
+  const { pvcs, loading: pvcLoading, error: pvcError, refresh: refreshPvcs } = usePVCs(selectedProject);
   const { createContainer, updateContainer, isActioning } = useBrewetContainer();
 
   const [selectedDc, setSelectedDc] = useState<DataConnection | null>(null);
@@ -49,40 +65,83 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
   const [isDeploying, setIsDeploying] = useState(false);
   const [createResults, setCreateResults] = useState<CreateResourceResult[]>([]);
 
-  const hasInitialized = useRef(false);
+  // Edit mode: the form shows nothing and saves nothing until all current values were read
+  const [isLoaded, setIsLoaded] = useState(!isEditMode);
+  const [savedSettings, setSavedSettings] = useState<ContainerSettings | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [unlistedPvcs, setUnlistedPvcs] = useState<PersistentVolumeClaim[]>([]);
+  const [edited, setEdited] = useState<ContainerUpdate['edited']>({});
+  const [isSaving, setIsSaving] = useState(false);
+
+  // After a change of project, the information about the previous one stays until the new one is read
+  const currentInfo = containerInfo?.namespace === selectedProject ? containerInfo : null;
+  const dataConnectionNames = useMemo(() => dataConnections.map((dc) => dc.metadata.name), [dataConnections]);
+
   useEffect(() => {
-    if (!isEditMode || hasInitialized.current) return;
-    if (dcLoading || pvcLoading) return;
+    if (!isEditMode || !selectedProject) return;
+    let isCurrent = true;
+    setSettingsError(null);
+    storageService.readSettingsSecret(selectedProject)
+      .then((restored) => { if (isCurrent) setSavedSettings(restored); })
+      .catch((err: Error) => { if (isCurrent) setSettingsError(err.message); });
+    return () => { isCurrent = false; };
+  }, [isEditMode, selectedProject, attempt]);
 
-    hasInitialized.current = true;
+  useEffect(() => {
+    if (isLoaded || !currentInfo || !savedSettings || dcLoading || pvcLoading || dcError || pvcError) return;
 
-    if (!containerInfo) return;
+    const dcName = findDataConnection(currentInfo.envFrom, dataConnectionNames);
+    setSelectedDc(dataConnections.find((dc) => dc.metadata.name === dcName) ?? null);
 
-    if (containerInfo.envFrom && containerInfo.envFrom.length > 0) {
-      const secretName = containerInfo.envFrom[0].secretRef.name;
-      const match = dataConnections.find((dc) => dc.metadata.name === secretName);
-      if (match) setSelectedDc(match);
-    }
+    const mounts = managedMounts(currentInfo, currentInfo.volumes).map(({ claimName, mount }): PvcMount => ({
+      pvc: pvcs.find((pvc) => pvc.metadata.name === claimName)
+        ?? { metadata: { name: claimName, namespace: currentInfo.namespace }, status: { phase: 'Not found' } },
+      mountPath: mount.mountPath,
+    }));
+    setPvcMounts(mounts);
+    setUnlistedPvcs(mounts.map(({ pvc }) => pvc).filter(
+      (pvc, i, all) => !pvcs.includes(pvc) && all.findIndex((p) => p.metadata.name === pvc.metadata.name) === i,
+    ));
+    setSettings(savedSettings);
+    setIsLoaded(true);
+  }, [isLoaded, currentInfo, savedSettings, dcLoading, pvcLoading, dcError, pvcError, dataConnections, dataConnectionNames, pvcs]);
 
-    if (selectedProject) {
-      storageService.readSettingsSecret(selectedProject).then((restored) => {
-        setSettings(restored);
-      }).catch(() => {});
-    }
+  const containerError = containerStatus === 'none'
+    ? 'Brewet is not set up in this project.'
+    : 'The Deployment of the storage backend could not be read.';
+  const loadError = isLoaded ? null : dcError || pvcError || settingsError
+    || (!currentInfo && (containerStatus === 'none' || containerStatus === 'error') ? containerError : null);
 
-    if (containerInfo.volumeMounts && containerInfo.volumes) {
-      const mounts: PvcMount[] = [];
-      for (const vm of containerInfo.volumeMounts) {
-        const vol = containerInfo.volumes.find((v) => v.name === vm.name);
-        if (!vol?.persistentVolumeClaim) continue;
-        const pvc = pvcs.find((p) => p.metadata.name === vol.persistentVolumeClaim!.claimName);
-        if (pvc) {
-          mounts.push({ pvc, mountPath: vm.mountPath });
-        }
-      }
-      setPvcMounts(mounts);
-    }
-  }, [isEditMode, dcLoading, pvcLoading, dataConnections, pvcs, containerInfo]);
+  const handleRetry = () => {
+    if (dcError) refreshDataConnections();
+    if (pvcError) refreshPvcs();
+    if (settingsError) setAttempt((n) => n + 1);
+    if (!currentInfo) refreshContainerStatus();
+  };
+
+  // What was edited once is always written, also after it was set back: an earlier attempt to save
+  // may have written the other value
+  const handleDcSelect = (dc: DataConnection | null) => {
+    setSelectedDc(dc);
+    setEdited((prev) => ({ ...prev, dataConnection: true }));
+  };
+
+  const handleMountsChange = (mounts: PvcMount[]) => {
+    const describe = (list: PvcMount[], name: string) =>
+      list.filter(({ pvc }) => pvc.metadata.name === name).map(({ mountPath }) => mountPath).join();
+    const names = [...pvcMounts, ...mounts].map(({ pvc }) => pvc.metadata.name)
+      .filter((name) => describe(pvcMounts, name) !== describe(mounts, name));
+    setPvcMounts(mounts);
+    setEdited((prev) => ({ ...prev, pvcs: [...new Set([...(prev.pvcs ?? []), ...names])] }));
+  };
+
+  const handleSettingsChange = (next: ContainerSettings) => {
+    const fields = (Object.keys(next) as (keyof ContainerSettings)[])
+      .filter((field) => next[field] !== settings[field]);
+    setSettings(next);
+    setEdited((prev) => ({ ...prev, settings: [...new Set([...(prev.settings ?? []), ...fields])] }));
+  };
 
   const hasMountPathErrors = useMemo(() => {
     if (pvcMounts.length === 0) return false;
@@ -94,7 +153,7 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
 
   const hasProxyErrors = !isValidProxy(settings.httpProxy) || !isValidProxy(settings.httpsProxy);
 
-  const canSave = !hasMountPathErrors && !hasProxyErrors && !isActioning;
+  const canSave = !hasMountPathErrors && !hasProxyErrors && !isActioning && !isSaving && isLoaded;
 
   const handleSave = useCallback(async () => {
     if (!selectedProject || !canSave) return;
@@ -106,9 +165,33 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
       settings,
     };
 
-    const results = isEditMode
-      ? await updateContainer(config)
-      : await createContainer(config);
+    if (isEditMode) {
+      setIsSaving(true);
+      try {
+        const results = await updateContainer({ ...config, edited, dataConnectionNames });
+        const failure = results.find((r) => !r.success);
+        if (failure) {
+          setCreateError(results.some((r) => r.success)
+            ? `The settings were saved, but the storage backend was not updated (${failure.resource}: ${failure.error}). It keeps running as before. Click Save to try again.`
+            : `Nothing was changed (${failure.resource}: ${failure.error}). Click Save to try again.`);
+          return;
+        }
+        if (!results.some((r) => r.newPod)) {
+          try {
+            await applySettings(selectedProject, settings);
+          } catch (err) {
+            setCreateError(`Everything was saved, but the running storage backend did not take all new values (${(err as Error).message}). Click Save to try again, or stop and start Brewet.`);
+            return;
+          }
+        }
+        onClose();
+      } finally {
+        setIsSaving(false);
+      }
+      return;
+    }
+
+    const results = await createContainer(config);
 
     const wasAborted = results.some((r) => r.resource === 'Operation' && r.error === 'Aborted');
     if (wasAborted) return;
@@ -119,39 +202,18 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
       return;
     }
 
-    if (isEditMode) {
-      await Promise.all([
-        storageService.updateProxySettings(selectedProject, {
-          httpProxy: settings.httpProxy ?? '',
-          httpsProxy: settings.httpsProxy ?? '',
-          noProxy: settings.noProxy,
-        }),
-        storageService.updateHuggingFaceSettings(selectedProject, {
-          hfToken: settings.hfToken ?? '',
-        }),
-        storageService.updateMaxConcurrentTransfers(
-          selectedProject,
-          settings.maxConcurrentTransfers ?? 2,
-        ),
-        storageService.updateMaxFilesPerPage(
-          selectedProject,
-          settings.maxFilesPerPage ?? 100,
-        ),
-      ]).catch(() => {});
-      onClose();
-    } else {
-      setCreateResults(results);
-      setIsDeploying(true);
-    }
-  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, createContainer, updateContainer, onClose]);
+    setCreateResults(results);
+    setIsDeploying(true);
+  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, edited, dataConnectionNames, createContainer, updateContainer, onClose]);
 
   const handleClose = useCallback(() => {
+    if (isSaving) return;
     setSelectedDc(null);
     setPvcMounts([]);
     setSettings({});
     setCreateError(null);
     onClose();
-  }, [onClose]);
+  }, [isSaving, onClose]);
 
   if (isDeploying) {
     const isRunning = containerStatus === 'running';
@@ -219,7 +281,14 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
         description={`Project: ${selectedProject ?? ''}`}
       />
       <ModalBody>
-        <Wizard
+        {loadError && (
+          <LoadError
+            title="The current configuration could not be read"
+            message={loadError}
+            onRetry={handleRetry}
+          />
+        )}
+        {!loadError && <Wizard
           onSave={handleSave}
           onClose={handleClose}
           height={400}
@@ -230,10 +299,11 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
           >
             <DataConnectionStep
               dataConnections={dataConnections}
-              loading={dcLoading}
+              loading={dcLoading || !isLoaded}
               error={dcError}
               selectedConnection={selectedDc}
-              onSelect={setSelectedDc}
+              onSelect={handleDcSelect}
+              otherSecrets={isEditMode ? findOtherSecrets(currentInfo?.envFrom, dataConnectionNames) : []}
             />
           </WizardStep>
           <WizardStep
@@ -241,11 +311,11 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
             id="pvc-selection"
           >
             <PvcSelectionStep
-              pvcs={pvcs}
-              loading={pvcLoading}
+              pvcs={[...pvcs, ...unlistedPvcs]}
+              loading={pvcLoading || !isLoaded}
               error={pvcError}
               selectedMounts={pvcMounts}
-              onMountsChange={setPvcMounts}
+              onMountsChange={handleMountsChange}
             />
           </WizardStep>
           <WizardStep
@@ -253,10 +323,9 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
             id="configuration"
             footer={{ isNextDisabled: hasProxyErrors }}
           >
-            <ConfigurationStep
-              settings={settings}
-              onChange={setSettings}
-            />
+            {isLoaded
+              ? <ConfigurationStep settings={settings} onChange={handleSettingsChange} />
+              : <Spinner aria-label="Loading configuration" />}
           </WizardStep>
           <WizardStep
             name="Review"
@@ -266,16 +335,19 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
               nextButtonText: isEditMode ? 'Save' : 'Create',
             }}
           >
-            <ReviewStep
-              namespace={selectedProject ?? ''}
-              dataConnection={selectedDc}
-              pvcMounts={pvcMounts}
-              settings={settings}
-              isCreating={isActioning}
-              createError={createError}
-            />
+            {isLoaded ? (
+              <ReviewStep
+                namespace={selectedProject ?? ''}
+                dataConnection={selectedDc}
+                pvcMounts={pvcMounts}
+                settings={settings}
+                isEditMode={isEditMode}
+                isCreating={isActioning || isSaving}
+                createError={createError}
+              />
+            ) : <Spinner aria-label="Loading configuration" />}
           </WizardStep>
-        </Wizard>
+        </Wizard>}
       </ModalBody>
     </Modal>
   );

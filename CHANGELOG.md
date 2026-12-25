@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **Files over 1 MiB that were uploaded to a PVC with any earlier version were cut** to their first 1,048,576 bytes, although the upload was reported as successful. **Upload these files again**, after deleting or renaming the cut copy. Cut files are exactly 1,048,576 bytes long: to list them, run `find <mount path> -type f -size 1048576c` in a terminal of the project's storage backend pod (`brewet-storage-backend`), where the PVCs are mounted. S3 uploads were cut the same way, but only above 20 GB (or `MAX_FILE_SIZE_GB`). Transfers and HuggingFace imports were not affected ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
-- **The storage backend must be updated in every project**: upgrading the plugin does not do it, and a project keeps cutting files until then. In each project, open the Brewet configuration (pencil icon) and save it, which redeploys the storage backend with the image of the installed plugin version. A `MAX_FILE_SIZE_GB` added to that Deployment by hand must then be added again
+- **The storage backend must be updated in every project**: upgrading the plugin does not do it, and a project keeps cutting files until then. In each project, open the Brewet configuration (pencil icon) and save it, which redeploys the storage backend with the image of the installed plugin version. Saving keeps what you changed in that Deployment by hand, such as `MAX_FILE_SIZE_GB`; only the image is replaced
 
 ### Added
 
@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Saving **Edit Brewet configuration** no longer loses values ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228)):
+  - Everything in the project's Deployment and settings Secret that Brewet does not manage is kept, such as `MAX_FILE_SIZE_GB`, resources, node selectors, tolerations, labels, additional volumes and containers. Only the image and what you changed in the form are written. The Settings page keeps additional values of the Secret too
+  - The form opened without the Data Connection and the PVCs in use, so that saving removed them unless they were selected again. It now shows them
+  - A stopped Brewet stays stopped when its configuration is saved. Before, saving started it
+- The configuration form and the Settings tabs no longer show empty or default values when the current ones cannot be read, or not yet. They show the error with a **Retry** link, and nothing can be saved until the values were read ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228))
+- After a change of project, the Settings page no longer shows the values of the previous project when those of the new one cannot be read ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228))
+- When saving the configuration fails, the form stays open and tells what was saved and what was not, also when only the running storage backend did not take the new values. Saving can then be repeated ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228))
+- Opening the dashboard no longer sends empty settings to a running storage backend whose settings Secret is missing ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228))
 - The storage backend no longer cuts files over 1 MiB uploaded to a PVC: it stores a file completely or refuses it. Its maximum size (`MAX_FILE_SIZE_GB`, default 20) now applies to PVC and S3 uploads alike, and a larger file is refused with status 413 and a message; before, S3 uploads over it were cut and reported as successful ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
 - An upload that is refused, cancelled or interrupted, or that fails because the disk is full, no longer leaves a partial file on the PVC or an unfinished multipart upload in S3 ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
 - The part size that the storage backend uses for S3 no longer limits uploads, transfers and HuggingFace imports to about 48.8 GiB per file: it now follows the file size. A HuggingFace file whose size is not announced can have up to 156 GiB ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))

@@ -1,11 +1,14 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { useBrewetContext } from '~/app/context/BrewetContext';
-import { ContainerConfig } from '~/app/types/k8s';
+import { ContainerConfig, ContainerUpdate, Deployment } from '~/app/types/k8s';
+import { startsNewPod, updateDeployment } from '~/app/utils/deploymentUpdate';
+import { findMissingSecrets, readResource, replaceResource, updateSettingsSecret } from '~/app/utils/k8sApi';
 import {
   buildDeployment,
   buildService,
   buildNetworkPolicy,
   buildSettingsSecret,
+  settingsToStringData,
   DEPLOYMENT_NAME,
   SETTINGS_SECRET_NAME,
 } from '~/app/utils/k8sResources';
@@ -34,6 +37,36 @@ export interface CreateResourceResult {
   resource: string;
   success: boolean;
   error?: string;
+  /** The saved settings are read by a new pod, so a running one does not need them */
+  newPod?: boolean;
+}
+
+/** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
+async function saveContainer(project: string, update: ContainerUpdate): Promise<CreateResourceResult[]> {
+  const ns = encodeURIComponent(project);
+  const deployUrl = `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`;
+  const results: CreateResourceResult[] = [];
+  let resource = 'Deployment';
+  try {
+    // Tried before the first write, so that a Deployment that cannot be updated leaves nothing half done
+    const deployment = await readResource<Deployment>(deployUrl);
+    const missing = await findMissingSecrets(project, deployment, update.dataConnectionNames);
+    const change = (current: Deployment) => updateDeployment(current, update, missing);
+    change(deployment);
+
+    // First, because the pod started by the new Deployment reads it
+    resource = 'Secret';
+    await updateSettingsSecret(project, settingsToStringData(update.settings, update.edited.settings));
+    results.push({ resource, success: true });
+
+    resource = 'Deployment';
+    const { before, after } = await replaceResource<Deployment>(deployUrl, change);
+    results.push({ resource, success: true, newPod: startsNewPod(before, after) });
+  } catch (err: unknown) {
+    console.error('Update operation failed:', err);
+    results.push({ resource, success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+  return results;
 }
 
 export function useBrewetContainer() {
@@ -235,79 +268,20 @@ export function useBrewetContainer() {
     [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
   );
 
+  // Not cancelled when the form is closed: stopping between the two writes would leave it half done
   const updateContainer = useCallback(
-    async (config: ContainerConfig): Promise<CreateResourceResult[]> => {
+    async (update: ContainerUpdate): Promise<CreateResourceResult[]> => {
       if (!selectedProject) return [];
-
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
       setIsActioning(true);
-
-      const ns = encodeURIComponent(selectedProject);
-      const results: CreateResourceResult[] = [];
-
-      const deployment = buildDeployment(selectedProject, config);
-      const settingsSecret = buildSettingsSecret(selectedProject, config.settings);
-
       try {
-        const secretRes = await fetch(
-          `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(settingsSecret),
-            signal: controller.signal,
-          },
-        );
-        if (!secretRes.ok) {
-          const text = await secretRes.text().catch(() => '');
-          results.push({ resource: 'Secret', success: false, error: `${secretRes.status}: ${text}` });
-        } else {
-          results.push({ resource: 'Secret', success: true });
-        }
-
-        if (results.every((r) => r.success)) {
-          const deployUrl = `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`;
-          const getRes = await fetch(deployUrl, { signal: controller.signal });
-          if (!getRes.ok) {
-            const text = await getRes.text().catch(() => '');
-            results.push({ resource: 'Deployment', success: false, error: `${getRes.status}: ${text}` });
-          } else {
-            const current = await getRes.json();
-            const updated = {
-              ...deployment,
-              metadata: { ...deployment.metadata, resourceVersion: current.metadata.resourceVersion as string },
-            };
-            const res = await fetch(deployUrl, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(updated),
-              signal: controller.signal,
-            });
-            if (!res.ok) {
-              const text = await res.text().catch(() => '');
-              results.push({ resource: 'Deployment', success: false, error: `${res.status}: ${text}` });
-            } else {
-              results.push({ resource: 'Deployment', success: true });
-            }
-          }
-        }
-
-        if (results.every((r) => r.success)) {
-          scheduleRefresh();
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') return results;
-        console.error('Update operation failed:', err);
-        refreshContainerStatus();
+        return await saveContainer(selectedProject, update);
       } finally {
+        // At once, because the form is closed after saving, and a timer would end with it
+        refreshContainerStatus();
         setIsActioning(false);
       }
-
-      return results;
     },
-    [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
+    [selectedProject, refreshContainerStatus, setIsActioning],
   );
 
   return {

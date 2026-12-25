@@ -3,7 +3,8 @@ import { ContainerConfig, ContainerSettings } from '~/app/types/k8s';
 export const DEPLOYMENT_NAME = 'brewet-storage-backend';
 export const SETTINGS_SECRET_NAME = 'brewet-storage-backend-settings';
 const SERVICE_PORT = 8888;
-const CONTAINER_IMAGE_DEFAULT =
+export const CONTAINER_NAME = 'storage-backend';
+export const CONTAINER_IMAGE_DEFAULT =
   process.env.STORAGE_BACKEND_IMAGE ||
   'quay.io/rh-ai-community-plugins/brewet-storage-backend:0.1.2';
 const DEFAULT_MOUNT_PREFIX = '/opt/app-root/src';
@@ -81,7 +82,7 @@ export function buildDeployment(
           },
           containers: [
             {
-              name: 'storage-backend',
+              name: CONTAINER_NAME,
               image,
               ports: [{ containerPort: SERVICE_PORT, protocol: 'TCP' }],
               env,
@@ -169,6 +170,25 @@ export function buildNetworkPolicy(namespace: string, bffNamespace: string) {
 
 export function defaultMountPath(pvcName: string): string {
   return `${DEFAULT_MOUNT_PREFIX}/${pvcName}`;
+}
+
+const SETTINGS_KEYS: Record<keyof ContainerSettings, string> = {
+  hfToken: 'HF_TOKEN',
+  httpProxy: 'HTTP_PROXY',
+  httpsProxy: 'HTTPS_PROXY',
+  noProxy: 'NO_PROXY',
+  maxConcurrentTransfers: 'MAX_CONCURRENT_TRANSFERS',
+  maxFilesPerPage: 'MAX_FILES_PER_PAGE',
+  allowedFileExtensions: 'ALLOWED_FILE_EXTENSIONS',
+  blockedFileExtensions: 'BLOCKED_FILE_EXTENSIONS',
+};
+
+/** The given settings only, as they are named in the Secret */
+export function settingsToStringData(
+  settings: ContainerSettings = {},
+  fields: (keyof ContainerSettings)[] = [],
+): Record<string, string> {
+  return Object.fromEntries(fields.map((field) => [SETTINGS_KEYS[field], String(settings[field] ?? '')]));
 }
 
 export function buildSettingsSecret(namespace: string, settings: ContainerSettings = {}) {

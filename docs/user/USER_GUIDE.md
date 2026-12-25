@@ -103,9 +103,13 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration.
 
+Saving writes the values you changed, and the storage backend image of the installed plugin version. Everything else in the Deployment and in the settings Secret is kept, also what you added by hand: environment variables such as `MAX_FILE_SIZE_GB`, resources, node selectors, tolerations, labels, volumes or sidecar containers. An image that you set by hand is replaced. PVCs that you mounted by hand appear as selected only if their mount path is listed in `LOCAL_STORAGE_PATHS`; the others stay mounted. A stopped Brewet stays stopped.
+
+If the current configuration cannot be read, the wizard shows the error and a **Retry** link instead of the form. If saving fails, a message on the last step tells what was saved. Click **Save** again once the cause is solved.
+
 ### Updating the storage backend
 
-Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. The storage backend restarts with the version that belongs to the plugin; running transfers are interrupted, so wait for them to finish first.
+Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. No value has to be entered again. The storage backend restarts with the version that belongs to the plugin (a stopped one, when you start it); running transfers are interrupted, so wait for them to finish first.
 
 ### Deleting Brewet
 
@@ -152,7 +156,7 @@ Each file shows its upload status:
 - **Error** — Upload failed; the reason is shown below the file, and the other files are still uploaded
 - **Cancelled** — Upload was cancelled by the user
 
-A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
+A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. To change it, set this variable in the `brewet-storage-backend` Deployment of the project, for example with `oc set env deployment/brewet-storage-backend MAX_FILE_SIZE_GB=50`. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
 
 While a file is being uploaded to a PVC, it is kept in the destination folder under a hidden name (`.brewet-upload-<id>.tmp`). If the storage backend is stopped at that moment, this file stays there. It appears in the file listing after an hour and can be deleted.
 

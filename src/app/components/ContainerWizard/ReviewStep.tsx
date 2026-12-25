@@ -19,6 +19,7 @@ interface ReviewStepProps {
   dataConnection: DataConnection | null;
   pvcMounts: PvcMount[];
   settings?: ContainerSettings;
+  isEditMode?: boolean;
   isCreating: boolean;
   createError: string | null;
 }
@@ -33,6 +34,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   dataConnection,
   pvcMounts,
   settings,
+  isEditMode = false,
   isCreating,
   createError,
 }) => {
@@ -45,7 +47,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   <Stack hasGutter>
     <StackItem>
       <Content component="p">
-        Review the configuration before creating.
+        Review the configuration before {isEditMode ? 'saving' : 'creating'}.
       </Content>
     </StackItem>
     <StackItem>
@@ -120,13 +122,13 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
     </StackItem>
     {isCreating && (
       <StackItem>
-        <Spinner aria-label="Creating Brewet resources" size="lg" />
-        <Content component="p">Creating Brewet resources...</Content>
+        <Spinner aria-label={isEditMode ? 'Saving the configuration' : 'Creating Brewet resources'} size="lg" />
+        <Content component="p">{isEditMode ? 'Saving the configuration...' : 'Creating Brewet resources...'}</Content>
       </StackItem>
     )}
     {createError && (
       <StackItem>
-        <Alert variant="danger" isInline title="Creation failed">
+        <Alert variant="danger" isInline title={isEditMode ? 'Saving failed' : 'Creation failed'}>
           {createError}
         </Alert>
       </StackItem>

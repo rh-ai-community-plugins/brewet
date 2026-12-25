@@ -1,6 +1,8 @@
 import { apiClient } from '~/app/services/apiClient';
 import { base64Encode } from '~/app/utils/encoding';
-import { buildSettingsSecret, SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
+import { base64Decode } from '~/app/utils/encoding';
+import { updateSettingsSecret } from '~/app/utils/k8sApi';
+import { SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
 import type { ContainerSettings } from '~/app/types/k8s';
 import type {
   StorageLocation,
@@ -489,7 +491,7 @@ class StorageService {
     if (!res.ok) throw new Error(`Failed to read settings: ${res.status}`);
     const secret = await res.json();
     const data: Record<string, string> = secret.data ?? {};
-    const decode = (v: string) => atob(v);
+    const decode = base64Decode;
     const settings: ContainerSettings = {};
     if (data.HF_TOKEN) settings.hfToken = decode(data.HF_TOKEN);
     if (data.HTTP_PROXY) settings.httpProxy = decode(data.HTTP_PROXY);
@@ -517,53 +519,7 @@ class StorageService {
     stringData: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<void> {
-    const ns = encodeURIComponent(namespace);
-    const current = await this.readSettingsSecret(namespace, signal);
-    const merged: ContainerSettings = { ...current };
-    if ('HF_TOKEN' in stringData) merged.hfToken = stringData.HF_TOKEN;
-    if ('HTTP_PROXY' in stringData) merged.httpProxy = stringData.HTTP_PROXY;
-    if ('HTTPS_PROXY' in stringData) merged.httpsProxy = stringData.HTTPS_PROXY;
-    if ('NO_PROXY' in stringData) merged.noProxy = stringData.NO_PROXY;
-    if ('MAX_CONCURRENT_TRANSFERS' in stringData) {
-      merged.maxConcurrentTransfers = parseInt(stringData.MAX_CONCURRENT_TRANSFERS, 10);
-    }
-    if ('MAX_FILES_PER_PAGE' in stringData) {
-      merged.maxFilesPerPage = parseInt(stringData.MAX_FILES_PER_PAGE, 10);
-    }
-    if ('ALLOWED_FILE_EXTENSIONS' in stringData) {
-      merged.allowedFileExtensions = stringData.ALLOWED_FILE_EXTENSIONS;
-    }
-    if ('BLOCKED_FILE_EXTENSIONS' in stringData) {
-      merged.blockedFileExtensions = stringData.BLOCKED_FILE_EXTENSIONS;
-    }
-    const body = buildSettingsSecret(namespace, merged);
-    const url = `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`;
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (res.status === 404) {
-      const createRes = await fetch(
-        `/api/k8s/api/v1/namespaces/${ns}/secrets`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          signal,
-        },
-      );
-      if (!createRes.ok) {
-        const text = await createRes.text().catch(() => '');
-        throw new Error(`Failed to create settings secret: ${createRes.status} ${text}`);
-      }
-      return;
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Failed to save settings: ${res.status} ${text}`);
-    }
+    await updateSettingsSecret(namespace, stringData, signal);
   }
 }
 

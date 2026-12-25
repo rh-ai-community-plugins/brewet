@@ -16,6 +16,8 @@ interface DataConnectionStepProps {
   error: string | null;
   selectedConnection: DataConnection | null;
   onSelect: (dc: DataConnection | null) => void;
+  /** Secrets that the storage backend also reads, although they are not Data Connections */
+  otherSecrets?: string[];
 }
 
 export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
@@ -24,6 +26,7 @@ export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
   error,
   selectedConnection,
   onSelect,
+  otherSecrets = [],
 }) => {
   if (loading) {
     return <Spinner aria-label="Loading data connections" />;
@@ -73,6 +76,14 @@ export const DataConnectionStep: React.FC<DataConnectionStepProps> = ({
           })}
         </FormGroup>
       </StackItem>
+      {otherSecrets.length > 0 && (
+        <StackItem>
+          <Alert variant="info" isInline title={`Other Secrets in use: ${otherSecrets.join(', ')}`}>
+            The storage backend also reads these Secrets, which are not Data Connections of this
+            project. Saving keeps them, unless they no longer exist.
+          </Alert>
+        </StackItem>
+      )}
       {dataConnections.length === 0 && (
         <StackItem>
           <Alert variant="info" isInline title="No Data Connections found">

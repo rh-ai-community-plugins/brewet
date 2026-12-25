@@ -3,7 +3,7 @@ import { PersistentVolumeClaim } from '~/app/types/k8s';
 
 export function usePVCs(namespace: string | null) {
   const [pvcs, setPvcs] = useState<PersistentVolumeClaim[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(namespace !== null);
   const [error, setError] = useState<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
 

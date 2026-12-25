@@ -256,6 +256,7 @@ describe('useBrewetContainer', () => {
     const currentDeployment = {
       ...mockDeployment,
       metadata: { ...mockDeployment.metadata, resourceVersion: '12345' },
+      spec: { replicas: 1, template: { spec: { containers: [{ name: 'storage-backend' }] } } },
     };
 
     global.fetch = jest.fn()
@@ -276,6 +277,9 @@ describe('useBrewetContainer', () => {
       await result.current.updateContainer({
         dataConnection: null,
         pvcMounts: [],
+        settings: { maxFilesPerPage: 50 },
+        edited: { settings: ['maxFilesPerPage'] },
+        dataConnectionNames: [],
       });
     });
 

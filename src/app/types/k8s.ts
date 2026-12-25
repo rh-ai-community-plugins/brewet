@@ -50,6 +50,68 @@ export interface ContainerConfig {
   settings?: ContainerSettings;
 }
 
+/** A form saved for an existing container: only the values marked as edited are written */
+export interface ContainerUpdate extends ContainerConfig {
+  edited: {
+    dataConnection?: boolean;
+    /** Names of the PVCs that were selected, deselected or given another path */
+    pvcs?: string[];
+    settings?: (keyof ContainerSettings)[];
+  };
+  /** Names of the Data Connections of the project, to tell them from other Secrets in use */
+  dataConnectionNames: string[];
+}
+
+export interface EnvVar {
+  name: string;
+  value?: string;
+  valueFrom?: unknown;
+}
+
+export interface EnvFromSource {
+  secretRef?: { name: string; optional?: boolean };
+  [field: string]: unknown;
+}
+
+export interface Volume {
+  name: string;
+  persistentVolumeClaim?: { claimName: string; readOnly?: boolean };
+  [field: string]: unknown;
+}
+
+export interface VolumeMount {
+  name: string;
+  mountPath: string;
+  [field: string]: unknown;
+}
+
+export interface Container {
+  name: string;
+  image?: string;
+  env?: EnvVar[];
+  envFrom?: EnvFromSource[];
+  volumeMounts?: VolumeMount[];
+  [field: string]: unknown;
+}
+
+export interface PodSpec {
+  containers: Container[];
+  initContainers?: Container[];
+  volumes?: Volume[];
+  [field: string]: unknown;
+}
+
+export interface Deployment {
+  metadata: K8sMetadata & { resourceVersion?: string };
+  spec: {
+    replicas?: number;
+    paused?: boolean;
+    template: { spec: PodSpec; [field: string]: unknown };
+    [field: string]: unknown;
+  };
+  [field: string]: unknown;
+}
+
 export interface PvcMount {
   pvc: PersistentVolumeClaim;
   mountPath: string;

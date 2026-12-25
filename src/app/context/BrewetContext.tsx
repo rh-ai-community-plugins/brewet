@@ -3,6 +3,9 @@ import { useLocation } from 'react-router-dom';
 import { useProjects, Project } from '~/app/hooks/useProjects';
 import { useFavoriteProjects } from '~/app/hooks/useFavoriteProjects';
 import { storageService } from '~/app/services/storageService';
+import type { Container, EnvFromSource, EnvVar, Volume, VolumeMount } from '~/app/types/k8s';
+import { applySettings } from '~/app/utils/applySettings';
+import { findStorageContainer } from '~/app/utils/deploymentUpdate';
 
 export type ContainerStatus = 'none' | 'stopped' | 'running' | 'starting' | 'error';
 
@@ -12,10 +15,10 @@ export interface ContainerInfo {
   replicas: number;
   readyReplicas: number;
   creationTimestamp?: string;
-  env?: Array<{ name: string; value: string }>;
-  envFrom?: Array<{ secretRef: { name: string } }>;
-  volumes?: Array<{ name: string; persistentVolumeClaim?: { claimName: string } }>;
-  volumeMounts?: Array<{ name: string; mountPath: string }>;
+  env?: EnvVar[];
+  envFrom?: EnvFromSource[];
+  volumes?: Volume[];
+  volumeMounts?: VolumeMount[];
 }
 
 export interface BrewetContextValue {
@@ -108,6 +111,9 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const refreshContainerStatus = useCallback(() => {
+    // Called late, by an action that began in a project that is no longer selected
+    if (selectedProjectRef.current !== selectedProject) return;
+
     abortControllerRef.current?.abort();
 
     if (!selectedProject) {
@@ -144,12 +150,8 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const replicas = deployment.spec?.replicas ?? 0;
         const readyReplicas = deployment.status?.readyReplicas ?? 0;
 
-        const containers: Array<{
-          env?: Array<{ name: string; value: string }>;
-          envFrom?: Array<{ secretRef: { name: string } }>;
-          volumeMounts?: Array<{ name: string; mountPath: string }>;
-        }> = deployment.spec?.template?.spec?.containers ?? [];
-        const primaryContainer = containers[0] ?? {};
+        const containers: Container[] = deployment.spec?.template?.spec?.containers ?? [];
+        const primaryContainer: Partial<Container> = findStorageContainer(containers) ?? {};
 
         setContainerInfo({
           name,
@@ -214,43 +216,9 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     prevStatusRef.current = containerStatus;
     if (containerStatus !== 'running' || prev === 'running' || !selectedProject) return;
 
-    storageService.readSettingsSecret(selectedProject).then((s) => {
-      const promises: Promise<unknown>[] = [
-        storageService.updateProxySettings(selectedProject, {
-          httpProxy: s.httpProxy ?? '',
-          httpsProxy: s.httpsProxy ?? '',
-          noProxy: s.noProxy,
-        }),
-        storageService.updateHuggingFaceSettings(selectedProject, {
-          hfToken: s.hfToken ?? '',
-        }),
-        storageService.updateMaxConcurrentTransfers(
-          selectedProject,
-          s.maxConcurrentTransfers ?? 2,
-        ),
-        storageService.updateMaxFilesPerPage(
-          selectedProject,
-          s.maxFilesPerPage ?? 100,
-        ),
-      ];
-      if (s.allowedFileExtensions || s.blockedFileExtensions) {
-        const allowed = s.allowedFileExtensions
-          ? s.allowedFileExtensions.split(',').map((e) => e.trim()).filter(Boolean)
-          : [];
-        const blocked = s.blockedFileExtensions
-          ? s.blockedFileExtensions.split(',').map((e) => e.trim()).filter(Boolean)
-          : [];
-        if (allowed.length > 0 || blocked.length > 0) {
-          promises.push(
-            storageService.updateFileExtensions(selectedProject, {
-              allowedExtensions: allowed,
-              blockedExtensions: blocked,
-            }),
-          );
-        }
-      }
-      Promise.all(promises).catch(() => {});
-    }).catch(() => {});
+    storageService.readSettingsSecret(selectedProject)
+      .then((settings) => applySettings(selectedProject, settings))
+      .catch(() => {});
   }, [containerStatus, selectedProject]);
 
   const contextValue = useMemo(

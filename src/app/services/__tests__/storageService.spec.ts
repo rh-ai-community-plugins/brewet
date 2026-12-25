@@ -606,14 +606,17 @@ describe('transformLocalResponse', () => {
       const fetchMock = jest.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ data: encode(data) }),
+        json: () => Promise.resolve({ metadata: { resourceVersion: '1' }, data: encode(data) }),
       });
       global.fetch = fetchMock;
       return fetchMock;
     };
-    const written = (fetchMock: jest.Mock) => {
+    /** The values that the Secret has after the write: the cluster merges stringData into data */
+    const written = (fetchMock: jest.Mock): Record<string, string> => {
       const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
-      return JSON.parse(put[1].body).stringData;
+      const { data, stringData } = JSON.parse(put[1].body);
+      const kept = Object.entries<string>(data).map(([key, value]) => [key, atob(value)]);
+      return { ...Object.fromEntries(kept), ...stringData };
     };
 
     it('should tell an empty NO_PROXY from one that was never set', async () => {

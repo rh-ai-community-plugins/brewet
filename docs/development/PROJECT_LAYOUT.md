@@ -46,9 +46,12 @@ This is the directory structure of the Brewet plugin.
 │       │   ├── k8s.ts              #     K8s resource types
 │       │   └── storage.ts          #     Storage types (locations, files, transfers, settings)
 │       └── utils/                  #   Shared utilities
+│           ├── applySettings.ts    #     Send saved settings to the running storage backend
+│           ├── deploymentUpdate.ts #     Apply edited values to an existing Deployment, keeping the rest
 │           ├── emitter.ts          #     Simple event emitter
 │           ├── encoding.ts         #     URL-safe base64 encoding
 │           ├── format.ts           #     formatBytes and other formatters
+│           ├── k8sApi.ts           #     Read, change and replace K8s objects, with retry on conflict
 │           ├── k8sResources.ts     #     K8s resource builders (Deployment, Service, NetworkPolicy, Secret)
 │           └── transferUtils.ts    #     Transfer path utilities
 ├── config/                          # Webpack configs
