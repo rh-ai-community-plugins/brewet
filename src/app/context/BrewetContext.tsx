@@ -40,7 +40,12 @@ export interface BrewetContextValue {
 }
 
 const STORAGE_KEY = 'brewet.selected-project';
-const MAX_START_POLLS = 60; // 60 × 5 s = 5 minutes
+const START_POLL_MS = 5000;
+const ERROR_POLL_MS = 30_000;
+/** 11 minutes: Kubernetes itself reports a start that does not end after 10 */
+const MAX_START_POLLS = 132;
+/** Reads that may fail in a row while Brewet starts */
+const MAX_FAILED_READS = 2;
 
 type K8sCondition = { type: string; status: string; reason?: string };
 
@@ -101,8 +106,12 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const containerStatus = readProject === selectedProject ? readStatus : 'loading';
   const containerInfo = readProject === selectedProject ? readInfo : null;
   const [isActioning, setIsActioning] = useState(false);
+  const isStartingRef = useRef(false);
+  isStartingRef.current = containerStatus === 'starting';
   const abortControllerRef = useRef<AbortController | null>(null);
-  const pollCountRef = useRef(0);
+  // Of the version of the Deployment that is starting
+  const startRef = useRef({ version: '', polls: 0 });
+  const failedReadsRef = useRef(0);
 
   const setSelectedProject = useCallback((project: string | null) => {
     setSelectedProjectState(project);
@@ -162,6 +171,10 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const containers: Container[] = deployment.spec?.template?.spec?.containers ?? [];
         const primaryContainer: Partial<Container> = findStorageContainer(containers) ?? {};
 
+        failedReadsRef.current = 0;
+        const version = `${namespace}/${deployment.metadata.uid}/${deployment.metadata.generation}`;
+        if (startRef.current.version !== version) startRef.current = { version, polls: 0 };
+
         setReadProject(selectedProject);
         setContainerInfo({
           name,
@@ -188,8 +201,9 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (replicas === 0) {
           setContainerStatus('stopped');
         } else if (readyReplicas > 0 && isRolledOut(deployment)) {
+          startRef.current.polls = 0;
           setContainerStatus('running');
-        } else if (isDeploymentFailed) {
+        } else if (isDeploymentFailed || startRef.current.polls >= MAX_START_POLLS) {
           setContainerStatus('error');
         } else {
           setContainerStatus('starting');
@@ -197,6 +211,8 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        failedReadsRef.current += 1;
+        if (isStartingRef.current && failedReadsRef.current <= MAX_FAILED_READS) return;
         setReadProject(selectedProject);
         setContainerStatus('error');
         setContainerInfo(null);
@@ -209,18 +225,13 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [refreshContainerStatus]);
 
   useEffect(() => {
-    if (containerStatus !== 'starting') {
-      pollCountRef.current = 0;
-      return;
-    }
+    // An error can end by itself, for example when the cluster has room again or answers again
+    if (containerStatus !== 'starting' && containerStatus !== 'error') return;
+    const isStarting = containerStatus === 'starting';
     const intervalId = setInterval(() => {
-      if (pollCountRef.current >= MAX_START_POLLS) {
-        setContainerStatus('error');
-        return;
-      }
-      pollCountRef.current += 1;
+      if (isStarting) startRef.current.polls += 1;
       refreshContainerStatus();
-    }, 5000);
+    }, isStarting ? START_POLL_MS : ERROR_POLL_MS);
     return () => clearInterval(intervalId);
   }, [containerStatus, refreshContainerStatus]);
 

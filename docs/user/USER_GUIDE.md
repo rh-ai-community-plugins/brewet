@@ -119,7 +119,7 @@ Brewet is shown as **Starting** until the new version runs, and as **Error** if 
 
 ```bash
 oc get pods -n <project> -l app=brewet-storage-backend \
-  -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[*].image
+  -o 'custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[*].image'
 ```
 
 There must be only pods with the image of the installed plugin version. If not, see the reason in `oc describe pod -n <project> -l app=brewet-storage-backend`.

@@ -296,7 +296,8 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               )}
               {isError && (
                 <Content component="p">
-                  <ExclamationCircleIcon color="var(--pf-t--global--color--status--danger--default)" /> Brewet failed to start
+                  <ExclamationCircleIcon color="var(--pf-t--global--color--status--danger--default)" />{' '}
+                  {containerInfo ? 'Brewet did not start. This window shows if it starts later.' : 'The status of Brewet cannot be read. Trying again…'}
                 </Content>
               )}
             </StackItem>

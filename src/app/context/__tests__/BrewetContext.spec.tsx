@@ -284,43 +284,87 @@ describe('BrewetContext', () => {
     });
   });
 
-  it('should transition to error after 60 poll iterations while starting', async () => {
-    jest.useFakeTimers();
-
-    const startingDeployment = {
-      metadata: { name: 'brewet-storage-backend', namespace: 'ns' },
+  describe('while the status is polled', () => {
+    const deployment = (readyReplicas: number, generation = 1) => ({
+      metadata: { name: 'brewet-storage-backend', namespace: 'ns', generation },
       spec: { replicas: 1 },
-      status: { readyReplicas: 0 },
+      status: { observedGeneration: generation, replicas: 1, updatedReplicas: 1, readyReplicas },
+    });
+    const answer = (body: unknown, status = 200) =>
+      ({ ok: status < 400, status, json: () => Promise.resolve(body) });
+    let fetchMock: jest.Mock;
+
+    const start = async () => {
+      const { result } = renderHook(() => useBrewetContext(), { wrapper });
+      await act(async () => result.current.setSelectedProject('ns'));
+      return () => result.current.containerStatus;
+    };
+    const pass = async (seconds: number) => {
+      for (let i = 0; i < seconds; i += 5) {
+        await act(async () => { jest.advanceTimersByTime(5000); });
+      }
     };
 
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve(startingDeployment),
+    beforeEach(() => {
+      jest.useFakeTimers();
+      fetchMock = jest.fn().mockResolvedValue(answer(deployment(0)));
+      global.fetch = fetchMock;
+    });
+    afterEach(() => jest.useRealTimers());
+
+    it('shows an error after 11 minutes, and does not go back to starting', async () => {
+      const status = await start();
+      await pass(10 * 60);
+      expect(status()).toBe('starting');
+      await pass(65);
+      expect(status()).toBe('error');
+      await pass(120);
+      expect(status()).toBe('error');
     });
 
-    const { result } = renderHook(() => useBrewetContext(), { wrapper });
-
-    await act(async () => {
-      result.current.setSelectedProject('ns');
+    it('waits again after an error when a new version is saved', async () => {
+      const status = await start();
+      await pass(12 * 60);
+      expect(status()).toBe('error');
+      fetchMock.mockResolvedValue(answer(deployment(0, 2)));
+      await pass(30);
+      expect(status()).toBe('starting');
+      await pass(60);
+      expect(status()).toBe('starting');
     });
 
-    await waitFor(() => {
-      expect(result.current.containerStatus).toBe('starting');
+    it('shows that Brewet runs when it starts after an error', async () => {
+      const status = await start();
+      await pass(12 * 60);
+      expect(status()).toBe('error');
+      fetchMock.mockResolvedValue(answer(deployment(1)));
+      await pass(30);
+      expect(status()).toBe('running');
     });
 
-    // Advance through 60 intervals (the guard fires on the 61st tick)
-    for (let i = 0; i < 61; i++) {
-      await act(async () => {
-        jest.advanceTimersByTime(5000);
-      });
-    }
-
-    await waitFor(() => {
-      expect(result.current.containerStatus).toBe('error');
+    it('does not take a failed read during a start for an error', async () => {
+      const status = await start();
+      fetchMock.mockResolvedValueOnce(answer({}, 500)).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await pass(10);
+      expect(status()).toBe('starting');
+      await pass(5);
+      fetchMock.mockResolvedValueOnce(answer({}, 500));
+      await pass(5);
+      expect(status()).toBe('starting');
+      fetchMock.mockResolvedValue(answer(deployment(1)));
+      await pass(5);
+      expect(status()).toBe('running');
     });
 
-    jest.useRealTimers();
+    it('shows an error when the status cannot be read, and recovers', async () => {
+      const status = await start();
+      fetchMock.mockResolvedValue(answer({}, 500));
+      await pass(15);
+      expect(status()).toBe('error');
+      fetchMock.mockResolvedValue(answer(deployment(1)));
+      await pass(30);
+      expect(status()).toBe('running');
+    });
   });
 
   it('should reset poll count when status changes away from starting', async () => {
@@ -371,7 +415,7 @@ describe('BrewetContext', () => {
       expect(result.current.containerStatus).toBe('starting');
     });
 
-    // With the reset, we should have 60 full polls before erroring — not error yet after 1 tick
+    // With the reset, we should have all polls before erroring — not error yet after 1 tick
     await act(async () => { jest.advanceTimersByTime(5000); });
     expect(result.current.containerStatus).toBe('starting');
 
