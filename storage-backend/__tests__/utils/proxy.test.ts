@@ -1,6 +1,9 @@
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import { INVALID_PROXY, isValidProxy, proxyAgentFor, s3Url, shouldBypassProxy } from '../../src/utils/proxy';
+import * as proxy from '../../src/utils/proxy';
+
+const { INVALID_PROXY, isValidProxy, proxyAgentFor, s3Url } = proxy;
+const shouldBypassProxy = (url: string, noProxy?: string) => proxy.shouldBypassProxy(new URL(url), noProxy);
 
 describe('shouldBypassProxy', () => {
   const original = process.env.no_proxy;
@@ -51,9 +54,7 @@ describe('shouldBypassProxy', () => {
     'http://minio.my-project.svc.cluster.local.example.com',
     'http://badcluster.local',
     'http://cluster.local.example.com',
-    'not a url',
     'minio:9000',
-    '',
   ])('uses the proxy for "%s" without NO_PROXY', (url) => {
     expect(shouldBypassProxy(url)).toBe(false);
   });
@@ -119,6 +120,19 @@ describe('shouldBypassProxy', () => {
     expect(proxyAgentFor('https://example.com', { ...proxies, httpsProxy: '' })).toBeUndefined();
   });
 
+  it.each([' https://a.test', '\thttps://a.test', '\nhttps://a.test', 'ht\ntps://a.test', 'HTTPS://a.test'])(
+    'reads the scheme of %j as the clients do',
+    (url) => {
+      const agent = proxyAgentFor(url, { httpProxy: 'http://a:1', httpsProxy: 'http://b:2' });
+      expect(agent).toBeInstanceOf(HttpsProxyAgent);
+      expect(proxyAgentFor(url, { httpProxy: 'http://a:1', httpsProxy: '' })).toBeUndefined();
+    },
+  );
+
+  it.each(['', 'not a url'])('gives none for "%s", which no request can be sent to', (url) => {
+    expect(proxyAgentFor(url, { httpProxy: 'http://a:1', httpsProxy: 'http://b:2' })).toBeUndefined();
+  });
+
   it('refuses an invalid address only for the requests that need it', () => {
     const proxies = { httpProxy: 'http://u:p@host:99999', httpsProxy: 'http://b:2', noProxy: 'exempt.test' };
     expect(() => proxyAgentFor('http://example.com', proxies)).toThrow(new Error(INVALID_PROXY));
@@ -129,11 +143,11 @@ describe('shouldBypassProxy', () => {
 });
 
 describe('isValidProxy', () => {
-  it.each(['', 'http://proxy:8080', 'https://user:p%40ss@proxy', 'http://[fd00::1]:3128/'])('accepts "%s"', (a) => {
+  it.each(['', 'http://proxy:8080', 'https://user:p%40ss@proxy', 'http://[fd00::1]:3128/', '  ', ' http://proxy:8080 ', 'http://proxy:8080/path', 'http://u%40x:p%2Fw@proxy:8080/'])('accepts "%s"', (a) => {
     expect(isValidProxy(a)).toBe(true);
   });
 
-  it.each(['proxy', 'proxy:8080', 'socks5://proxy:1080', 'http://', 'http://u:p@host:99999', 'http://us3r:s3cr3t', 'http://u:100%@proxy'])(
+  it.each(['proxy', 'proxy:8080', 'socks5://proxy:1080', 'http://', 'http://u:p@host:99999', 'http://us3r:s3cr3t', 'http://u:100%@proxy', 'http://us3r:1234#x@proxy:3128', 'http://us3r:1234/x@proxy:3128', 'http://us3r:1234?x@proxy:3128', 'http://us3r:1234\\x@proxy:3128', 'http://u%E2:%82%AC@proxy', 'tcp://proxy:8080'])(
     'refuses "%s"',
     (a) => expect(isValidProxy(a)).toBe(false),
   );
@@ -152,7 +166,7 @@ describe('s3Url', () => {
   );
 
   it('is that of the variables of the SDK, if there is no endpoint', () => {
-    process.env.AWS_ENDPOINT_URL = 'http://all:1';
+    process.env.AWS_ENDPOINT_URL = ' http://all:1 ';
     expect(s3Url('', 'us-east-1')).toBe('http://all:1');
     process.env.AWS_ENDPOINT_URL_S3 = 'http://s3:2';
     expect(s3Url('', 'us-east-1')).toBe('http://s3:2');

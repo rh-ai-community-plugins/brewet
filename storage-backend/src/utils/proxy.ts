@@ -70,20 +70,13 @@ const matchesEntry = (entry: string, hostname: string, port: number): boolean =>
  * Tell whether a request to this URL must be sent directly, without a proxy
  *
  * @param noProxy - The NO_PROXY list, as saved in Settings or set on the container
- * @returns false if the URL cannot be parsed
  */
-export const shouldBypassProxy = (url: string, noProxy = ''): boolean => {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-  const hostname = normalizeHost(parsed.hostname);
+export const shouldBypassProxy = (target: URL, noProxy = ''): boolean => {
+  const hostname = normalizeHost(target.hostname);
   const type = ipType(hostname);
   if (type ? loopback.check(hostname, type) : isClusterName(hostname)) return true;
 
-  const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
   // The settings Secret only sets NO_PROXY. no_proxy, if the container has it, adds to it
   return `${noProxy},${process.env.no_proxy ?? ''}`
     .split(/[,\s]+/)
@@ -99,12 +92,15 @@ export const isInvalidProxyError = (error: unknown): boolean =>
 
 /** Whether a proxy address can be used: an http or https URL, or empty for no proxy */
 export const isValidProxy = (address: string): boolean => {
-  if (!address) return true;
+  if (!address.trim()) return true;
   try {
-    const { protocol, username, password } = new URL(address);
+    const { protocol, username, password, pathname, search, hash } = new URL(address);
     // The proxy agents decode these, and fail if they cannot
-    decodeURIComponent(username + password);
-    return protocol === 'http:' || protocol === 'https:';
+    decodeURIComponent(username);
+    decodeURIComponent(password);
+    // With an unencoded / ? # or \ in the password, a part of it would be taken for the host
+    const isMisread = address.includes('\\') || `${pathname}${search}${hash}`.includes('@');
+    return (protocol === 'http:' || protocol === 'https:') && !isMisread;
   } catch {
     return false;
   }
@@ -113,7 +109,8 @@ export const isValidProxy = (address: string): boolean => {
 /**
  * The agent that sends a request to `url` through its proxy
  *
- * @returns undefined if the request must be sent directly
+ * @returns undefined if the request must be sent directly, or if `url` cannot be parsed, as
+ * nothing can be sent to it
  * @throws INVALID_PROXY if the request needs a proxy whose address cannot be used, as
  * sending it directly would go against what was configured
  */
@@ -121,16 +118,21 @@ export const proxyAgentFor = (
   url: string,
   { httpProxy, httpsProxy, noProxy }: ProxyConfig,
 ): HttpProxyAgent<string> | HttpsProxyAgent<string> | undefined => {
-  const isHttps = /^https:/i.test(url);
+  // Parsed as the clients do, which ignore blanks around a URL and line breaks in it. A
+  // scheme read in another way could send an https request in clear through the HTTP proxy
+  if (!URL.canParse(url)) return undefined;
+  const target = new URL(url);
+  const isHttps = target.protocol === 'https:';
   const proxy = isHttps ? httpsProxy : httpProxy;
-  if (!proxy || shouldBypassProxy(url, noProxy)) return undefined;
+  if (!proxy || shouldBypassProxy(target, noProxy)) return undefined;
   if (!isValidProxy(proxy)) throw new Error(INVALID_PROXY);
   return isHttps ? new HttpsProxyAgent(proxy) : new HttpProxyAgent(proxy);
 };
 
-/** The URL that S3 requests go to. Without an endpoint, the SDK uses its variables or AWS */
+/** The endpoint for the SDK: ours, or that of its variables. Empty for the one of AWS */
+export const s3Endpoint = (endpoint: string): string =>
+  (endpoint.trim() || process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL || '').trim();
+
+/** The URL that S3 requests go to */
 export const s3Url = (endpoint: string, region: string): string =>
-  endpoint ||
-  process.env.AWS_ENDPOINT_URL_S3 ||
-  process.env.AWS_ENDPOINT_URL ||
-  `https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;
+  s3Endpoint(endpoint) || `https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`;

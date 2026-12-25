@@ -4,18 +4,18 @@ import { NodeHttpHandler } from '@aws-sdk/node-http-handler';
 import { getApplyMd5BodyChecksumPlugin } from '@aws-sdk/middleware-apply-body-checksum';
 import http from 'http';
 import https from 'https';
-import { INVALID_PROXY, ProxyConfig, proxyAgentFor, s3Url } from './proxy';
+import { INVALID_PROXY, ProxyConfig, proxyAgentFor, s3Endpoint, s3Url } from './proxy';
 
 let accessKeyId = process.env.AWS_ACCESS_KEY_ID || '';
 let secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY || '';
 let region = process.env.AWS_DEFAULT_REGION || 'us-east-1';
-let endpoint = process.env.AWS_S3_ENDPOINT || '';
+let endpoint = (process.env.AWS_S3_ENDPOINT || '').trim();
 let defaultBucket = process.env.AWS_S3_BUCKET || '';
 let hfToken = process.env.HF_TOKEN || '';
 let maxConcurrentTransfers = parseInt(process.env.MAX_CONCURRENT_TRANSFERS || '2', 10);
 let maxFilesPerPage = parseInt(process.env.MAX_FILES_PER_PAGE || '100', 10);
-let httpProxy = process.env.HTTP_PROXY || '';
-let httpsProxy = process.env.HTTPS_PROXY || '';
+let httpProxy = (process.env.HTTP_PROXY || '').trim();
+let httpsProxy = (process.env.HTTPS_PROXY || '').trim();
 let noProxy = process.env.NO_PROXY || '';
 
 export const DEFAULT_EPHEMERAL_PATH = '/opt/app-root/src/data';
@@ -40,7 +40,7 @@ export const getProxyConfig = (): Required<ProxyConfig> => ({
 export const initializeS3Client = (): S3Client => {
   const s3ClientOptions: any = {
     region,
-    endpoint,
+    endpoint: s3Endpoint(endpoint),
     forcePathStyle: true,
     credentials: { accessKeyId, secretAccessKey },
     maxAttempts: 5,
@@ -87,7 +87,7 @@ export const updateS3Config = (
   accessKeyId = newAccessKeyId;
   secretAccessKey = newSecretAccessKey;
   region = newRegion;
-  endpoint = newEndpoint;
+  endpoint = newEndpoint.trim();
   defaultBucket = newDefaultBucket;
   const oldClient = s3Client;
   s3Client = initializeS3Client();
@@ -122,8 +122,8 @@ export const updateProxyConfig = (
   newHttpsProxy: string,
   newNoProxy: string = noProxy,
 ): void => {
-  httpProxy = newHttpProxy;
-  httpsProxy = newHttpsProxy;
+  httpProxy = newHttpProxy.trim();
+  httpsProxy = newHttpsProxy.trim();
   noProxy = newNoProxy;
   const oldClient = s3Client;
   s3Client = initializeS3Client();

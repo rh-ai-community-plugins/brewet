@@ -5,6 +5,7 @@
  * reaches the recording server. Nothing leaves the machine.
  */
 import { ListBucketsCommand } from '@aws-sdk/client-s3';
+import fastifyMultipart from '@fastify/multipart';
 import axios from 'axios';
 import dns from 'dns';
 import { EventEmitter } from 'events';
@@ -237,6 +238,83 @@ describe('AWS, used without an endpoint', () => {
   });
 });
 
+describe('an https endpoint with stray blanks', () => {
+  const testS3 = (endpoint: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/settings/test-s3',
+      payload: { accessKeyId: 'k', secretAccessKey: 's', region: 'us-east-1', endpoint },
+    });
+  const viaClient = (endpoint: string) => {
+    useEndpoint(endpoint);
+    return listBuckets().catch((): void => undefined);
+  };
+  const viaVariable = (send: (endpoint: string) => Promise<unknown>) => async (endpoint: string) => {
+    process.env.AWS_ENDPOINT_URL = endpoint;
+    try {
+      await send('');
+    } finally {
+      delete process.env.AWS_ENDPOINT_URL;
+    }
+  };
+  const senders: [string, (endpoint: string) => Promise<unknown>][] = [
+    ['S3 client', viaClient],
+    ['test-s3', testS3],
+    ['S3 client with AWS_ENDPOINT_URL', viaVariable(viaClient)],
+    ['test-s3 with AWS_ENDPOINT_URL', viaVariable(testS3)],
+  ];
+  const blanks = [' https://s3.a.test', '\thttps://s3.a.test', 'ht\ntps://s3.a.test\n'];
+
+  it.each(senders.flatMap(([name, send]) => blanks.map((url) => [name, url, send] as const)))(
+    '%s, %j: goes through a tunnel, never in clear',
+    async (_name, endpoint, send) => {
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      config.updateProxyConfig(proxyUrl, proxyUrl);
+
+      await send(endpoint);
+
+      expect(new Set(proxied)).toEqual(new Set(['CONNECT s3.a.test:443']));
+      expect([...served, ...resolved]).toEqual([]);
+    },
+  );
+
+  it('is saved and read without them, as are proxy addresses', async () => {
+    useEndpoint(' http://minio:9000\n');
+    expect(config.getS3Config().endpoint).toBe('http://minio:9000');
+
+    const proxies = { httpProxy: ` ${proxyUrl} `, httpsProxy: '   ' };
+    const saved = await app.inject({ method: 'PUT', url: '/settings/proxy', payload: proxies });
+    expect(saved.statusCode).toBe(200);
+    expect(config.getProxyConfig()).toMatchObject({ httpProxy: proxyUrl, httpsProxy: '' });
+
+    Object.assign(process.env, { HTTP_PROXY: '  ', HTTPS_PROXY: ` ${proxyUrl}\n`, AWS_S3_ENDPOINT: ' http://minio:9000 ' });
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const fresh: typeof config = require('../../src/utils/config');
+      expect(fresh.getProxyConfig()).toMatchObject({ httpProxy: '', httpsProxy: proxyUrl });
+      expect(fresh.getS3Config().endpoint).toBe('http://minio:9000');
+    });
+    delete process.env.AWS_S3_ENDPOINT;
+
+    const testUrl = `http://s3.example.test:${port}/`;
+    const tested = await app.inject({
+      method: 'POST',
+      url: '/settings/test-proxy',
+      payload: { ...proxies, testUrl },
+    });
+    expect(tested.statusCode).toBe(200);
+    expect(proxied).toEqual([`GET ${testUrl}`]);
+
+    const untested = await app.inject({
+      method: 'POST',
+      url: '/settings/test-proxy',
+      payload: { httpProxy: '  ', testUrl },
+    });
+    expect(untested.statusCode).toBe(200);
+    expect(proxied).toHaveLength(1);
+  });
+});
+
 describe('settings routes', () => {
   const testS3 = (host: string) =>
     app.inject({
@@ -458,6 +536,28 @@ describe('with a proxy address that is not valid', () => {
     expect(response.statusCode).toBe(500);
     expect(response.json().message).toContain(MESSAGE);
     expect(response.payload).not.toMatch(/us3r|s3cr3t/);
+    expect([...served, ...proxied, ...resolved]).toEqual([]);
+  });
+
+  it('an upload fails and says why', async () => {
+    config.updateProxyConfig(BAD, BAD);
+    useEndpoint(`http://s3.example.test:${port}`);
+    const form = new FormData();
+    form.append('file', new Blob(['text']), 'a.txt');
+    const { headers, body } = new Request('http://x', { method: 'POST', body: form });
+    const uploads = Fastify();
+    await uploads.register(fastifyMultipart);
+    await uploads.register(objectRoutes, { prefix: '/objects' });
+
+    const response = await uploads.inject({
+      method: 'POST',
+      url: `/objects/upload/bucket/${Buffer.from('a.txt').toString('base64')}`,
+      headers: { 'content-type': headers.get('content-type')! },
+      payload: Buffer.from(await new Response(body).arrayBuffer()),
+    });
+    await uploads.close();
+
+    expect(response.json()).toEqual({ error: 'InvalidProxy', message: MESSAGE });
     expect([...served, ...proxied, ...resolved]).toEqual([]);
   });
 

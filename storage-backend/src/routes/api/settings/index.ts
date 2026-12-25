@@ -18,7 +18,7 @@ import {
   getProxyConfig,
   updateProxyConfig,
 } from '../../../utils/config';
-import { INVALID_PROXY, isInvalidProxyError, isValidProxy, proxyAgentFor, s3Url } from '../../../utils/proxy';
+import { INVALID_PROXY, isInvalidProxyError, isValidProxy, proxyAgentFor, s3Endpoint, s3Url } from '../../../utils/proxy';
 import { updateTransferQueueConcurrency } from '../../../utils/transferQueue';
 import {
   getAllowedExtensions,
@@ -78,7 +78,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       const agent = proxyAgentFor(s3Url(endpoint, region), getProxyConfig());
       const s3ClientOptions: any = {
         region,
-        endpoint,
+        endpoint: s3Endpoint(endpoint),
         forcePathStyle: true,
         credentials: { accessKeyId, secretAccessKey },
       };
@@ -291,8 +291,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       return reply.code(400).send({ error: 'BadRequest', message: 'testUrl must be a string' });
     }
     // Always through the given proxy, even for a host that NO_PROXY exempts
-    const { httpProxy, httpsProxy, testUrl } = body as any;
-    if (!isValidProxy(httpProxy || '') || !isValidProxy(httpsProxy || '')) {
+    const { testUrl } = body as any;
+    const [httpProxy, httpsProxy] = [body.httpProxy, body.httpsProxy].map((value) => String(value ?? '').trim());
+    if (!isValidProxy(httpProxy) || !isValidProxy(httpsProxy)) {
       return reply.code(400).send({ error: 'InvalidProxy', message: INVALID_PROXY });
     }
 

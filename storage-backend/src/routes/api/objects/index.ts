@@ -16,7 +16,7 @@ import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import { base64Decode } from '../../../utils/encoding';
 import { getS3Config, getMaxFileSizeBytes, getHFConfig, getProxyConfig } from '../../../utils/config';
-import { proxyAgentFor } from '../../../utils/proxy';
+import { isInvalidProxyError, proxyAgentFor } from '../../../utils/proxy';
 import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
@@ -532,7 +532,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         await upload.done();
         return reply.send({ message: 'Object uploaded successfully' });
       } catch (e) {
-        if (e instanceof S3ServiceException) {
+        if (e instanceof S3ServiceException || isInvalidProxyError(e)) {
           return handleS3Error(e, reply);
         }
         const err = e as Error;
