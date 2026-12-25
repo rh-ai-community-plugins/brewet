@@ -17,7 +17,13 @@ import { PassThrough, Readable } from 'stream';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { base64Decode } from '../../../utils/encoding';
-import { getS3Config, getMaxFileSizeBytes, getHFConfig, getProxyConfig } from '../../../utils/config';
+import {
+  formatFileSize,
+  getS3Config,
+  getMaxFileSizeBytes,
+  getHFConfig,
+  getProxyConfig,
+} from '../../../utils/config';
 import { validatePath } from '../../../utils/localStorage';
 import {
   validateBucketName,
@@ -28,7 +34,13 @@ import {
 import { validateFileType } from '../../../utils/fileValidation';
 import { sanitizeFilename } from '../../../utils/sanitize';
 import { handleS3Error } from '../../../utils/s3-errors';
-import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
+import {
+  createProgressTransform,
+  discardBody,
+  multipartSettings,
+  receiveFile,
+  uploadWithCleanup,
+} from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
 
 const DEFAULT_MAX_KEYS = 500;
@@ -493,6 +505,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
   // Upload an object
   fastify.post(
     '/upload/:bucketName/:encodedKey',
+    { onSend: (req) => discardBody(req.raw) },
     async (req: FastifyRequest, reply: FastifyReply) => {
       const { bucketName, encodedKey } = req.params as { bucketName: string; encodedKey: string };
       const { s3Client } = getS3Config();
@@ -509,11 +522,12 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         return reply.code(400).send({ error: 'InvalidFileType', message: reason });
       }
 
+      const maxSize = getMaxFileSizeBytes();
+      const tooLargeMessage = `File too large: the maximum upload size is ${formatFileSize(maxSize)}`;
+
       let data;
       try {
-        data = await req.file({
-          limits: { fileSize: getMaxFileSizeBytes() },
-        });
+        data = await receiveFile(req, maxSize, () => new Error(tooLargeMessage));
       } catch {
         return reply.status(400).send({ error: 'Bad Request', message: 'Invalid multipart request' });
       }
@@ -523,16 +537,21 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
 
       try {
+        // The file is smaller than the request body, whose length is not always announced
+        const bodySize = Number(req.headers['content-length']) || maxSize;
         const upload = new Upload({
           client: s3Client,
-          queueSize: 4,
+          ...multipartSettings(Math.min(bodySize, maxSize)),
           leavePartsOnError: false,
           params: { Bucket: bucketName, Key: key, Body: data.file },
         });
 
-        await upload.done();
+        await uploadWithCleanup(upload);
         return reply.send({ message: 'Object uploaded successfully' });
       } catch (e) {
+        if (data.file.truncated) {
+          return reply.code(413).send({ error: 'Payload Too Large', message: tooLargeMessage });
+        }
         if (e instanceof S3ServiceException) {
           return handleS3Error(e, reply);
         }
@@ -847,7 +866,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           const pipelinePromise = pipeline(stream, progressTransform, passThrough);
           const upload = new Upload({
             client: s3Client,
-            queueSize: 4,
+            ...multipartSettings(contentLength),
             leavePartsOnError: false,
             params: {
               Bucket: body.bucketName!,

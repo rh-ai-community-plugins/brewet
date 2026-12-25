@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { getLocalStoragePaths, getMaxFileSizeBytes } from './config';
@@ -44,6 +45,57 @@ export class NotFoundError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'NotFoundError';
+  }
+}
+
+const UPLOAD_TEMP_NAME = /^\.brewet-upload-[0-9a-f-]{36}\.tmp$/;
+const UPLOAD_STALE_MS = 60 * 60 * 1000;
+
+/**
+ * A unique temporary path next to the destination, so that the file can get its name without being
+ * copied. Its length does not depend on the name, which may be as long as the filesystem allows.
+ */
+export const uploadTempPath = (filePath: string): string =>
+  path.join(path.dirname(filePath), `.brewet-upload-${randomUUID()}.tmp`);
+
+/**
+ * Whether a file is an upload in progress, which listings leave out. One that nothing has written
+ * to for an hour was left behind by a crash: it is listed, so that the user can delete it.
+ */
+const isUploadInProgress = (name: string, modified: Date): boolean =>
+  UPLOAD_TEMP_NAME.test(name) && Date.now() - modified.getTime() < UPLOAD_STALE_MS;
+
+/**
+ * Gives a completely written temporary file its final name, never replacing what is there.
+ * The caller removes the temporary path afterwards.
+ *
+ * @returns false if something already has that name
+ */
+export async function publishNewFile(tempPath: string, filePath: string): Promise<boolean> {
+  const unlessTaken = async (create: () => Promise<void>): Promise<boolean> => {
+    try {
+      await create();
+      return true;
+    } catch (error: any) {
+      if (error.code === 'EEXIST') return false;
+      throw error;
+    }
+  };
+
+  try {
+    // Unlike rename, link fails if the destination exists
+    return await unlessTaken(() => fs.link(tempPath, filePath));
+  } catch {
+    // Not every filesystem has hard links. Take the name with an exclusive create, which only one
+    // of two uploads can do, then rename onto the empty file
+    if (!(await unlessTaken(() => fs.writeFile(filePath, '', { flag: 'wx' })))) return false;
+    try {
+      await fs.rename(tempPath, filePath);
+      return true;
+    } catch (renameError) {
+      await fs.rm(filePath, { force: true });
+      throw renameError;
+    }
   }
 }
 
@@ -245,6 +297,7 @@ export async function listDirectory(
       if (entry.isFile() || entry.isSymbolicLink()) {
         try {
           const stats = await fs.stat(entryPath);
+          if (isUploadInProgress(entry.name, stats.mtime)) continue;
           fileEntry.size = stats.size;
           fileEntry.modified = stats.mtime.toISOString();
           if (entry.isSymbolicLink()) {

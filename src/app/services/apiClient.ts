@@ -83,8 +83,7 @@ export const apiClient = {
       signal,
     });
     if (!response.ok) {
-      const body = await response.text().catch(() => '');
-      throw new ApiError(body || response.statusText, response.status, response.statusText);
+      await handleResponse(response);
     }
     return response;
   },

@@ -121,6 +121,22 @@ describe('apiClient', () => {
     });
   });
 
+  describe('uploadFile', () => {
+    it('should throw the message of a refused upload', async () => {
+      const message = 'File too large: the maximum upload size is 20.00 GB';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 413,
+        statusText: 'Payload Too Large',
+        text: () => Promise.resolve(JSON.stringify({ error: 'Payload Too Large', message })),
+      });
+
+      const upload = apiClient.uploadFile('ns', '/local/files/local-0/YQ', new File(['a'], 'a'));
+
+      await expect(upload).rejects.toMatchObject({ message, status: 413 });
+    });
+  });
+
   describe('getDownloadUrl', () => {
     it('should return the full URL', () => {
       const url = apiClient.getDownloadUrl('ns', '/api/objects/download/bucket/key');

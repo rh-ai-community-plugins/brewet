@@ -368,6 +368,29 @@ describe('StorageBrowser', () => {
         expect(screen.queryByRole('button', { name: 'Cancel Upload' })).not.toBeInTheDocument();
       });
     });
+
+    it('should show why a file failed and carry on with the others', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      const reason = 'File too large: the maximum upload size is 20.00 GB';
+      mockStorageService.uploadFile.mockImplementation((_ns, _location, path) =>
+        path.endsWith('big.bin') ? Promise.reject(new Error(reason)) : Promise.resolve({} as Response),
+      );
+
+      render(<StorageBrowser />);
+      await waitFor(() => {
+        expect(screen.getByText('readme.txt')).toBeInTheDocument();
+      });
+      await userEvent.click(screen.getByText('Upload'));
+
+      const files = ['big.bin', 'small.bin'].map((name) => new File(['test'], name));
+      const items = files.map((file) => ({ kind: 'file', getAsFile: () => file }));
+      fireEvent.drop(screen.getByText(/Drag and drop/), { dataTransfer: { files, items, types: ['Files'] } });
+
+      expect(await screen.findByText('1 of 2 files uploaded')).toBeInTheDocument();
+      expect(screen.getAllByText(reason)).toHaveLength(1);
+      expect(screen.getByText(reason).closest('li')).toHaveTextContent('big.bin');
+      expect(mockStorageService.uploadFile).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('Load more', () => {
