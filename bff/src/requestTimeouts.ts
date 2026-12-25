@@ -3,6 +3,7 @@ import http from 'http';
 const HEADERS_TIMEOUT_MS = 60_000;
 const STALL_TIMEOUT_MS = 60_000;
 const MIN_BYTES = 16 * 1024;
+const CHECKS_PER_STALL = 4;
 
 interface StallOptions {
   /** How long a request body may go without `minBytes` of new data. */
@@ -40,7 +41,8 @@ function endWhenStalled(
   minBytes: number,
 ): void {
   const { socket } = req;
-  let since = Date.now();
+  // Counts checks, not time: data may be waiting to be read after the process was busy.
+  let checksWithoutData = 0;
   let bytesThen = socket.bytesRead;
 
   // Counts on the socket: a 'data' listener would start the body before the proxy reads it.
@@ -52,27 +54,33 @@ function endWhenStalled(
     // Not read at the moment: the storage backend is slow, not the client.
     const isHeldBack = !req.readableFlowing;
     if (isHeldBack || socket.bytesRead - bytesThen >= minBytes) {
-      since = Date.now();
+      checksWithoutData = 0;
       bytesThen = socket.bytesRead;
       return;
     }
-    if (Date.now() - since < stallMs) return;
+    checksWithoutData++;
+    if (checksWithoutData < CHECKS_PER_STALL) return;
 
     clearInterval(timer);
     console.warn('Ended a %s request whose data stopped arriving', req.method);
+    // Closes the connection. The proxy only ends its request to the storage backend when `req` is
+    // aborted, and closing the socket no longer does that once the answer was sent.
+    const end = () => req.destroy();
     if (res.headersSent) {
-      socket.destroy();
+      end();
       return;
     }
-    // `Connection: close` makes Node close the connection after the answer.
     res.writeHead(408, { 'Content-Type': 'application/json', Connection: 'close' });
     res.end(
       JSON.stringify({
         error: 'Request Timeout',
         detail: 'The upload was ended because its data stopped arriving.',
       }),
+      end,
     );
-  }, stallMs / 4);
+    // The answer cannot be sent if the client does not read
+    setTimeout(end, stallMs / CHECKS_PER_STALL).unref();
+  }, stallMs / CHECKS_PER_STALL);
   timer.unref();
   req.once('close', () => clearInterval(timer));
 }

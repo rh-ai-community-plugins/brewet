@@ -17,6 +17,10 @@ jest.mock('../src/requestTimeouts', () => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function waitUntil(isTrue: () => boolean): Promise<void> {
+  while (!isTrue()) await sleep(10);
+}
+
 /** Runs src/server.ts with the given storage backend. */
 async function startBff(backendPort: number): Promise<http.Server> {
   process.env.PORT = '0';
@@ -40,30 +44,33 @@ async function startBff(backendPort: number): Promise<http.Server> {
   return server!;
 }
 
+jest.setTimeout(30_000);
+
 describe('Request timeouts', () => {
   let backend: http.Server;
   let bff: http.Server;
   let port: number;
   let timers: NodeJS.Timeout[] = [];
   let configuredHeadersTimeout: number;
-  let received: { bytes: number; isWhole: boolean }[];
-  /** How the backend treats an upload before and after reading it. */
-  let readAfterMs: number;
-  let answerAfterMs: number;
+  let received: { bytes: number; isWhole: boolean; isAborted: boolean }[];
+  /** The backend waits for these before it reads an upload, and before it answers. */
+  let mayRead: Promise<unknown>;
+  let mayAnswer: Promise<unknown>;
 
   beforeAll(async () => {
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     backend = http.createServer(async (req, res) => {
-      const upload = { bytes: 0, isWhole: false };
+      const upload = { bytes: 0, isWhole: false, isAborted: false };
       received.push(upload);
       req.on('error', () => {});
-      const { readAfterMs: before, answerAfterMs: after } = { readAfterMs, answerAfterMs };
-      if (before) await sleep(before);
+      req.on('aborted', () => (upload.isAborted = true));
+      const answerWhen = mayAnswer;
+      await mayRead;
       req.on('data', (chunk) => (upload.bytes += chunk.length));
       req.on('end', async () => {
         upload.isWhole = true;
-        if (after) await sleep(after);
+        await answerWhen;
         res.end('stored');
       });
     });
@@ -85,8 +92,8 @@ describe('Request timeouts', () => {
 
   beforeEach(() => {
     received = [];
-    readAfterMs = 0;
-    answerAfterMs = 0;
+    mayRead = Promise.resolve();
+    mayAnswer = Promise.resolve();
   });
 
   afterEach(() => {
@@ -124,14 +131,15 @@ describe('Request timeouts', () => {
 
   it('lets an upload take as long as data keeps arriving', async () => {
     const { req, answer } = startUpload();
-    for (let i = 0; i < 40; i++) {
-      req.write(Buffer.alloc(1000));
-      await sleep(50);
+    for (let i = 0; i < 10; i++) {
+      req.write(Buffer.alloc(4000));
+      // Some checks see no new data
+      await sleep(STALL_MS / 2);
     }
     req.end();
 
     expect(await answer).toBe(200);
-    expect(received).toEqual([{ bytes: 40_000, isWhole: true }]);
+    expect(received).toEqual([{ bytes: 40_000, isWhole: true, isAborted: false }]);
   });
 
   it('ends an upload whose data stops arriving', async () => {
@@ -141,33 +149,32 @@ describe('Request timeouts', () => {
     req.write(Buffer.alloc(25_000));
 
     expect(await answer).toBe(408);
-    const ms = await closed;
-    expect(ms).toBeGreaterThanOrEqual(STALL_MS);
-    expect(ms).toBeLessThan(STALL_MS * 4);
-    await sleep(50);
-    expect(received).toEqual([{ bytes: 50_000, isWhole: false }]);
+    expect(await closed).toBeGreaterThanOrEqual(STALL_MS);
+    // The storage backend is told, so that it can clean up
+    await waitUntil(() => received[0].isAborted);
+    expect(received).toEqual([{ bytes: 50_000, isWhole: false, isAborted: true }]);
   });
 
   it('ends an upload that only sends a few bytes now and then', async () => {
-    const { req, answer, closed } = startUpload();
+    const { req, answer } = startUpload();
     timers.push(setInterval(() => req.write('a'), 50));
 
     expect(await answer).toBe(408);
-    expect(await closed).toBeLessThan(STALL_MS * 4);
   });
 
   it('does not take a slow storage backend for a stalled client', async () => {
-    readAfterMs = STALL_MS * 4;
+    // Held back for much longer than a client may stall
+    mayRead = sleep(STALL_MS * 4);
     const bytes = 16 * 1024 * 1024;
     const { req, answer } = startUpload();
     req.end(Buffer.alloc(bytes));
 
     expect(await answer).toBe(200);
-    expect(received).toEqual([{ bytes, isWhole: true }]);
+    expect(received).toEqual([{ bytes, isWhole: true, isAborted: false }]);
   });
 
   it('waits for the answer once an upload has arrived', async () => {
-    answerAfterMs = STALL_MS * 4;
+    mayAnswer = sleep(STALL_MS * 4);
     const { req, answer } = startUpload();
     req.end('a small file');
 
@@ -187,6 +194,19 @@ describe('Request timeouts', () => {
 
     await new Promise((resolve) => socket.on('close', resolve));
     expect(answer).toContain(`HTTP/1.1 ${status} `);
+  });
+
+  it('ends a stalled upload when the answer cannot be sent', async () => {
+    // A client that reads nothing, with full buffers in between: writing never finishes
+    bff.once('request', (req: http.IncomingMessage) => {
+      req.socket._write = () => {};
+      req.socket._writev = undefined;
+    });
+    const { req, closed } = startUpload();
+    req.write(Buffer.alloc(2000));
+
+    await closed;
+    await waitUntil(() => received[0].isAborted);
   });
 
   it('still limits the time for the headers', async () => {

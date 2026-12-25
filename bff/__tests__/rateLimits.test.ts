@@ -63,7 +63,7 @@ describe('Rate limits', () => {
     });
   }
 
-  const list = () => send('GET', '/api/my-project/buckets');
+  const list = (project = 'my-project') => send('GET', `/api/${project}/buckets`);
   const upload = () =>
     send(
       'POST',
@@ -87,7 +87,7 @@ describe('Rate limits', () => {
   it('lets several users behind one address list and preview files', async () => {
     await startBff();
 
-    expect(await getStatuses(1500, list)).toEqual([200]);
+    expect(await getStatuses(1500, () => list())).toEqual([200]);
   }, 60_000);
 
   it('uses the configured limits, and says when to try again', async () => {
@@ -100,10 +100,18 @@ describe('Rate limits', () => {
     expect(Number(refusedUpload.headers['retry-after'])).toBeLessThanOrEqual(30);
 
     // Uploads did not use up the other requests
-    expect(await getStatuses(2, list)).toEqual([200]);
+    expect(await getStatuses(2, () => list())).toEqual([200]);
     const refusedList = await list();
     expect(refusedList.status).toBe(429);
     expect(refusedList.headers['retry-after']).toBeDefined();
+  });
+
+  it('counts every project apart', async () => {
+    await startBff({ RATE_LIMIT_MAX: '1' });
+
+    expect((await list('project-a')).status).toBe(200);
+    expect((await list('project-a')).status).toBe(429);
+    expect((await list('project-b')).status).toBe(200);
   });
 
   it('accepts requests again after the time in Retry-After', async () => {

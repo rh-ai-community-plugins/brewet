@@ -91,7 +91,7 @@ bff:
   # Requests allowed per project, client address and BFF pod, so that one client
   # cannot take the whole BFF. The users of a project may share one address,
   # because the dashboard's proxy can hide theirs: do not set these for one user.
-  # Must be positive integers (>= 1).
+  # Must be integers from 1 to 1000000000.
   rateLimit:
     # -- Uploaded files per minute. The UI sends one request per file.
     uploadsPerMinute: 30000

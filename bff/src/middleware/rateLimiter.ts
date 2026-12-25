@@ -7,9 +7,8 @@ import { Request, RequestHandler } from 'express';
  * requests a minute.
  *
  * They are high because the users of a project can share one address, when the dashboard's proxy
- * hides theirs. Uploads count apart: the UI sends one request per file, each after the previous
- * one is stored, so a folder of small files makes thousands of them a minute. They must not use
- * up the requests of the other users.
+ * hides theirs. Uploads count apart: the UI sends one request per file, so a folder of small files
+ * makes as many requests as it has files. They must not use up the requests of the other users.
  */
 const DEFAULT_WINDOW_MS = 60_000;
 const DEFAULT_MAX = 6_000;

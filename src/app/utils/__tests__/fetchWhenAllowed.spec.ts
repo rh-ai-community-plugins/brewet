@@ -52,6 +52,24 @@ describe('fetchWhenAllowed', () => {
     expect(onWaiting.mock.calls).toEqual([[true], [false]]);
   });
 
+  it('gives up the refused request, and leaves nothing on the signal', async () => {
+    const cancel = jest.fn().mockRejectedValue(new Error('already closed'));
+    fetchMock
+      .mockResolvedValueOnce({ ...refused('1'), body: { cancel } })
+      .mockResolvedValueOnce(ok);
+    const { signal } = new AbortController();
+    const add = jest.spyOn(signal, 'addEventListener');
+    const remove = jest.spyOn(signal, 'removeEventListener');
+
+    const result = fetchWhenAllowed('/a', { signal });
+    await jest.advanceTimersByTimeAsync(1000);
+
+    await expect(result).resolves.toBe(ok);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith('abort', add.mock.calls[0][1]);
+  });
+
   it('gives up after five waits', async () => {
     fetchMock.mockImplementation(async () => refused('1'));
 
