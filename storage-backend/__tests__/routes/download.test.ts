@@ -252,7 +252,7 @@ describe.each(['download', 'view'])('PVC %s', (route) => {
   });
 
   it('sends only the announced size when the file grows meanwhile', async () => {
-    const size = 32 * MIB;
+    const size = 32 * MIB + 17; // Not a multiple of the read size
     fs.writeFileSync(file('growing'), Buffer.alloc(size, 'a'));
 
     // Both requests share a connection, so surplus bytes would land in front of the second answer
