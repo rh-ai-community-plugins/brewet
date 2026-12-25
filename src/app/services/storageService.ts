@@ -459,7 +459,7 @@ class StorageService {
     namespace: string,
     jobId: string,
     signal?: AbortSignal,
-  ): Promise<{ cleaned: number; errors: number; kept?: number; jobId: string }> {
+  ): Promise<{ cleaned: number; errors: number; remaining?: number; jobId: string }> {
     return apiClient.post(namespace, `/transfer/${encodeURIComponent(jobId)}/cleanup`, undefined, signal);
   }
 

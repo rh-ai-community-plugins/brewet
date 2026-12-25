@@ -99,7 +99,8 @@ export interface TransferJob {
 export interface ConflictCheckResult {
   conflicts: Array<{
     path: string;
-    sourceSize: number;
+    /** null when the size of the source file could not be read */
+    sourceSize: number | null;
     destinationSize: number;
   }>;
   nonConflicting: string[];
@@ -180,4 +181,6 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
+  /** Missing when the project runs an older storage backend, whose cleanup deletes moved files */
+  cleanupKeepsMovedFiles?: boolean;
 }

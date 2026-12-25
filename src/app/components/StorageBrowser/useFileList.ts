@@ -222,6 +222,16 @@ export function useFileList({
     return () => transferEmitter.off('transfer:completed', handler);
   }, [selectedLocation]);
 
+  useEffect(() => {
+    // Some files may have been moved away: neither list nor select them any longer
+    const handler = () => {
+      setSelectedFiles(new Set());
+      loadFilesRef.current?.();
+    };
+    transferEmitter.on('transfer:cancelled', handler);
+    return () => transferEmitter.off('transfer:cancelled', handler);
+  }, []);
+
   const displayFiles = useMemo(() => {
     if (!searchText || (searchText.length >= 3 && searchMode === 'startsWith' && selectedLocation?.type === 's3')) {
       return files;

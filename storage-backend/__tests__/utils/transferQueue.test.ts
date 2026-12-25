@@ -255,38 +255,19 @@ describe('TransferQueue', () => {
     });
   });
 
-  describe('isMovedTo', () => {
-    const HOUR = 60 * 60 * 1000;
-    let now: jest.SpyInstance;
-    let time: number;
-
-    beforeEach(() => {
-      time = 1_000_000;
-      now = jest.spyOn(Date, 'now').mockImplementation(() => time);
-    });
-    afterEach(() => now.mockRestore());
-
-    const settle = () => new Promise((resolve) => setImmediate(resolve));
-
-    it('remembers what was moved for as long as a job from the same time can be cleaned up', async () => {
-      const longJob = queue.queueJob('cross-storage', makeFiles(1), delayedExecutor(60_000), makeDestination());
-      time += 1000;
-      const move = queue.queueJob(
-        'cross-storage', makeFiles(1), immediateExecutor(), makeDestination({ movedTo: new Set(['s3:b/a.txt']) }),
-      );
-      await settle();
-      expect(queue.getProgress(move)?.status).toBe('completed');
-
-      time += 2 * HOUR;
-      queue.queueJob('cross-storage', makeFiles(1), immediateExecutor(), makeDestination());
-      expect(queue.isMovedTo('s3:b/a.txt')).toBe(true);
-
-      queue.cancelJob(longJob);
-      await settle();
-      time += 2 * HOUR;
-      queue.queueJob('cross-storage', makeFiles(1), immediateExecutor(), makeDestination());
-      expect(queue.isMovedTo('s3:b/a.txt')).toBe(false);
-      expect(queue.getJob(move)).toBeUndefined();
-    });
+  it('forgets finished jobs also while another job never ends', async () => {
+    let time = 1_000_000;
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      queue.queueJob('cross-storage', makeFiles(1), () => new Promise(() => {}), makeDestination());
+      for (let i = 0; i < 20; i++) {
+        queue.queueJob('cross-storage', makeFiles(1), immediateExecutor(), makeDestination());
+        await new Promise((resolve) => setImmediate(resolve));
+        time += 30 * 60 * 1000;
+      }
+      expect((queue as unknown as { jobs: Map<string, unknown> }).jobs.size).toBeLessThan(6);
+    } finally {
+      now.mockRestore();
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import TransferModal from '../StorageBrowser/TransferModal';
 import { storageService } from '~/app/services/storageService';
@@ -161,6 +161,20 @@ describe('TransferModal', () => {
       expect(screen.getByLabelText('Overwrite existing files')).toBeChecked();
       expect(screen.getByLabelText('Skip conflicting files')).not.toBeChecked();
       expect(screen.getByLabelText(/Rename with suffix/)).not.toBeChecked();
+    });
+
+    it('should not show a size of zero for a source file that could not be read', async () => {
+      mockService.checkConflicts.mockResolvedValue({
+        conflicts: [{ path: 'file1.txt', sourceSize: null, destinationSize: 512 }],
+        nonConflicting: [],
+      });
+
+      render(<TransferModal {...defaultProps} />);
+      await userEvent.click(screen.getByText('Select destination...'));
+      await userEvent.click(screen.getByText('dest-bucket'));
+      await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+      expect(await screen.findByText(/source: unknown size, dest: 512/)).toBeInTheDocument();
     });
 
     it('should show warning from conflict check', async () => {
@@ -409,6 +423,7 @@ describe('TransferModal', () => {
             type: 'cross-storage',
             totalFiles: 2,
             completedFiles: 1,
+            cleanupKeepsMovedFiles: true,
             failedFiles: 0,
             cancelledFiles: 1,
             totalBytes: 2000,
@@ -423,9 +438,13 @@ describe('TransferModal', () => {
       });
     });
 
-    describe('cancelled move', () => {
-      const cancelledProgress = (files: TransferProgress['files']): TransferProgress => ({
-        jobId: 'job-move',
+    describe('after a cancel', () => {
+      type File = TransferProgress['files'][0];
+      const file = (name: string, rest: Partial<File> = {}): File => ({
+        sourcePath: name, destinationPath: name, size: 10, loaded: 10, status: 'completed', ...rest,
+      });
+      const cancelledWith = (files: File[], rest: Partial<TransferProgress> = {}): TransferProgress => ({
+        jobId: 'job-x',
         status: 'cancelled',
         type: 'cross-storage',
         totalFiles: files.length,
@@ -435,24 +454,33 @@ describe('TransferModal', () => {
         totalBytes: 100,
         loadedBytes: 50,
         files,
+        cleanupKeepsMovedFiles: true,
+        ...rest,
       });
-      const file = (name: string, rest: Partial<TransferProgress['files'][0]>): TransferProgress['files'][0] => ({
-        sourcePath: name, destinationPath: name, size: 10, loaded: 10, status: 'completed', ...rest,
+      const moved = file('a.txt', { sourceRemoval: 'done' });
+      const moving = file('last.txt', { status: 'active', sourceRemoval: 'started' });
+      const notMoved = file('kept.txt', { status: 'cancelled' });
+      const emit = jest.mocked(transferEmitter.emit);
+
+      beforeEach(() => {
+        mockService.cleanupTransfer.mockReset();
+        mockService.getTransferProgress.mockReset();
+        mockService.cleanupTransfer.mockResolvedValue({ cleaned: 0, errors: 0, remaining: 0, jobId: 'job-x' });
+        emit.mockClear();
       });
 
-      async function cancelWith(atCancel: TransferProgress, afterCleanup: Promise<TransferProgress>) {
+      async function cancel(atCancel: TransferProgress, { copy = false } = {}) {
         mockService.checkConflicts.mockResolvedValue({ conflicts: [], nonConflicting: [] });
         mockService.initiateTransfer.mockResolvedValue({
-          jobId: 'job-move', sseUrl: '/api/transfer/progress/job-move', fileCount: 3, totalSize: 100,
+          jobId: 'job-x', sseUrl: '/api/transfer/progress/job-x', fileCount: 3, totalSize: 100,
         });
-        mockService.getTransferSseUrl.mockReturnValue('/progress/job-move');
-        mockService.cleanupTransfer.mockResolvedValue({ cleaned: 0, errors: 0, kept: 1, jobId: 'job-move' });
-        mockService.getTransferProgress.mockReturnValue(afterCleanup);
+        mockService.getTransferSseUrl.mockReturnValue('/progress/job-x');
         const mockES = setupEventSourceMock();
 
         render(<TransferModal {...defaultProps} />);
         await userEvent.click(screen.getByText('Select destination...'));
         await userEvent.click(screen.getByText('dest-bucket'));
+        if (copy) await userEvent.click(screen.getByRole('checkbox'));
         await userEvent.click(screen.getByRole('button', { name: 'Next' }));
         await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
         await act(async () => {
@@ -460,41 +488,73 @@ describe('TransferModal', () => {
         });
       }
 
-      const cancelled = file('kept.txt', { status: 'cancelled' });
+      const names = (list: string) =>
+        within(screen.getByRole('region', { name: list })).getAllByRole('listitem').map((item) => item.textContent);
 
       it('should say what was moved and what was not, with the outcome of the last file', async () => {
-        await cancelWith(
-          cancelledProgress([
-            file('a.txt', { sourceRemoval: 'done' }),
-            file('last.txt', { status: 'active', sourceRemoval: 'started' }),
-            cancelled,
-          ]),
-          Promise.resolve(
-            cancelledProgress([
-              file('a.txt', { sourceRemoval: 'done' }),
-              file('last.txt', { sourceRemoval: 'done' }),
-              cancelled,
-            ]),
-          ),
+        mockService.getTransferProgress.mockResolvedValue(
+          cancelledWith([moved, file('last.txt', { sourceRemoval: 'done' }), notMoved]),
         );
+        await cancel(cancelledWith([moved, moving, notMoved]));
 
-        expect(await screen.findByText(/2 files moved\. They are now at the destination only/)).toBeInTheDocument();
-        expect(screen.getByText(/1 file not moved\. Nothing was removed from the source/)).toBeInTheDocument();
-        const names = screen.getAllByRole('listitem').map((item) => item.textContent);
-        expect(names).toEqual(['a.txt', 'last.txt', 'kept.txt']);
+        expect(
+          await screen.findByText('2 files moved to the destination, 1 file not moved and still at the source.'),
+        ).toBeInTheDocument();
+        expect(names('Moved')).toEqual(['a.txt', 'last.txt']);
+        expect(names('Not moved')).toEqual(['kept.txt']);
         expect(screen.queryByText(/not confirmed/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/may still be at the destination/)).not.toBeInTheDocument();
+        const list = screen.getByRole('region', { name: 'Moved' });
+        expect(list).toHaveAttribute('tabindex', '0');
+        expect(list.closest('[aria-live]')).toBeNull();
       });
 
       it('should not claim that a file was moved or kept when that is not known', async () => {
-        await cancelWith(
-          cancelledProgress([file('last.txt', { status: 'active', sourceRemoval: 'started' }), cancelled]),
-          Promise.reject(new Error('offline')),
+        mockService.getTransferProgress.mockRejectedValue(new Error('offline'));
+        await cancel(cancelledWith([moving, notMoved]));
+
+        expect(await screen.findByText(/1 file copied to the destination, but it is not confirmed/)).toBeInTheDocument();
+        expect(names('Check in both locations')).toEqual(['last.txt']);
+        expect(names('Not moved')).toEqual(['kept.txt']);
+      });
+
+      it('should not clean up a move of an older storage backend, and say how to update it', async () => {
+        await cancel(
+          cancelledWith([file('a.txt'), file('last.txt', { status: 'cancelled' })], {
+            cleanupKeepsMovedFiles: undefined,
+          }),
         );
 
-        expect(await screen.findByText(/1 file copied to the destination, but removal from the source is not confirmed/))
-          .toBeInTheDocument();
-        expect(screen.getByText(/0 files moved/)).toBeInTheDocument();
-        expect(screen.getByText(/1 file not moved/)).toBeInTheDocument();
+        expect(await screen.findByText(/cannot tell which files were moved/)).toBeInTheDocument();
+        expect(screen.getByText(/Edit Brewet configuration/)).toBeInTheDocument();
+        expect(screen.queryByText(/files? moved/)).not.toBeInTheDocument();
+        expect(mockService.cleanupTransfer).not.toHaveBeenCalled();
+        expect(emit).toHaveBeenCalledWith('transfer:cancelled', { jobId: 'job-x' });
+      });
+
+      it('should clean up a copy also with an older storage backend', async () => {
+        await cancel(cancelledWith([file('a.txt')], { cleanupKeepsMovedFiles: undefined }), { copy: true });
+        expect(await screen.findByText('The copies were removed from the destination.')).toBeInTheDocument();
+      });
+
+      it.each([
+        ['reports it', () => Promise.resolve({ cleaned: 1, errors: 0, remaining: 1, jobId: 'job-x' })],
+        ['of an older version reports it', () => Promise.resolve({ cleaned: 1, errors: 1, jobId: 'job-x' })],
+        ['fails', () => Promise.reject(new Error('timeout'))],
+      ])('should say that copies may remain when cleanup %s', async (_name, result) => {
+        mockService.cleanupTransfer.mockImplementation(result);
+        await cancel(cancelledWith([file('a.txt')]), { copy: true });
+        expect(await screen.findByText(/may still be at the destination/)).toBeInTheDocument();
+        expect(screen.queryByText('The copies were removed from the destination.')).not.toBeInTheDocument();
+      });
+
+      it('should announce the cancel only when the final state is known', async () => {
+        let finish!: (progress: TransferProgress) => void;
+        mockService.getTransferProgress.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+        await cancel(cancelledWith([moving]));
+        expect(emit).not.toHaveBeenCalledWith('transfer:cancelled', expect.anything());
+        await act(async () => finish(cancelledWith([moved])));
+        expect(emit).toHaveBeenCalledWith('transfer:cancelled', { jobId: 'job-x' });
       });
     });
 
@@ -517,6 +577,7 @@ describe('TransferModal', () => {
         type: 'cross-storage',
         totalFiles: 2,
         completedFiles: 1,
+        cleanupKeepsMovedFiles: true,
         failedFiles: 0,
         cancelledFiles: 1,
         totalBytes: 2000,

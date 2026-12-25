@@ -17,8 +17,11 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import https from 'https';
+import objectRoutes from '../../src/routes/api/objects/index';
 import transferRoutes from '../../src/routes/api/transfer/index';
-import { transferQueue } from '../../src/utils/transferQueue';
+import { forgetWrites } from '../../src/utils/transferPaths';
+import { TransferJob, transferQueue } from '../../src/utils/transferQueue';
 
 const mockRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'brewet-move-')));
 
@@ -28,6 +31,8 @@ jest.mock('../../src/utils/config', () => {
   return {
     getS3Config: () => ({ s3Client: client }),
     getMaxConcurrentTransfers: () => 4,
+    getHFConfig: () => '',
+    getProxyConfig: () => ({ httpProxy: '', httpsProxy: '' }),
     // The third location is a folder of the first one
     getLocalStoragePaths: () => ['one', 'two', 'one/nested'].map((d) => `${mockRoot}/${d}`),
   };
@@ -72,6 +77,7 @@ function read(id: string): string {
 beforeAll(async () => {
   app = Fastify();
   app.register(transferRoutes, { prefix: '/api/transfer' });
+  app.register(objectRoutes, { prefix: '/api/objects' });
   await app.ready();
 });
 
@@ -85,7 +91,10 @@ beforeEach(async () => {
   after = {};
   gates = [];
   objects.clear();
-  (transferQueue as unknown as { jobs: Map<string, unknown> }).jobs.clear();
+  const { jobs } = transferQueue as unknown as { jobs: Map<string, TransferJob> };
+  forgetWrites(new Set([...jobs.values()].flatMap((job) => job.files)));
+  jobs.clear();
+  jest.spyOn(console, 'warn').mockImplementation(() => undefined);
   for (const dir of ['one', 'two']) await fs.rm(path.join(mockRoot, dir), { recursive: true, force: true });
   await fs.mkdir(path.join(mockRoot, 'one/nested'), { recursive: true });
   await fs.mkdir(path.join(mockRoot, 'two'));
@@ -122,7 +131,10 @@ beforeEach(async () => {
   );
 });
 
-afterEach(() => gates.forEach((g) => g.open()));
+afterEach(() => {
+  jest.restoreAllMocks();
+  gates.forEach((g) => g.open());
+});
 
 const call = async (method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object) =>
   (await app.inject({ method, url: `/api/transfer${url}`, payload })).json();
@@ -254,14 +266,14 @@ describe('cancel around the source delete', () => {
   ])('keeps the destination when the source delete reports an error but %s', async (_name, when, expected) => {
     await put('s3-source/a.txt', 'A');
     (when === 'after' ? after : before)['delete s3-source/a.txt'] = () => {
-      throw new Error('socket hang up');
+      throw Object.assign(new Error('InternalError'), { $metadata: { httpStatusCode: 500 } });
     };
     const id = await start('s3:s3-source', 's3:s3-dest', ['a.txt']);
     await finished(id);
     await cleanup(id);
 
     expect(await stored()).toEqual(expected);
-    expect(await progress(id)).toMatchObject({ status: 'failed', error: expect.stringContaining('Copied, but') });
+    expect(await progress(id)).toMatchObject({ status: 'failed', error: '"a.txt" was copied, but it is not known whether its source was removed' });
     expect(await fileOf(id, 'a.txt')).toMatchObject({ sourceRemoval: 'failed' });
   });
 });
@@ -280,8 +292,11 @@ describe('move onto itself', () => {
     await finished(id);
     await cleanup(id);
     expect((await stored())[place]).toBe('A');
-    expect((await fileOf(id, source.endsWith('nested') ? 'nested/a.txt' : 'a.txt')).error).toBe(
-      'Source and destination are the same file',
+    const name = source.endsWith('nested') ? 'nested/a.txt' : 'a.txt';
+    expect(await fileOf(id, name)).toMatchObject(
+      conflictResolution === 'skip'
+        ? { status: 'completed' }
+        : { status: 'failed', error: `"${name}" was not transferred: source and destination are the same file` },
     );
   });
 
@@ -290,6 +305,39 @@ describe('move onto itself', () => {
     await finished(await start('local:local-0', 'local:local-0', ['a.txt'], { conflictResolution: 'rename' }));
     const left = Object.entries(await stored());
     expect(left).toEqual([[expect.stringMatching(/^one\/a_\d+\.txt$/), 'A']]);
+  });
+});
+
+describe('failed source delete', () => {
+  it('says that the source could not be removed when S3 refuses', async () => {
+    await put('s3-source/a.txt', 'A');
+    before['delete s3-source/a.txt'] = () => {
+      throw Object.assign(new Error('AccessDenied'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } });
+    };
+    const id = await start('s3:s3-source', 's3:s3-dest', ['a.txt']);
+    await finished(id);
+    expect((await progress(id)).error).toBe(
+      '"a.txt" was copied, but its source could not be removed: access was denied',
+    );
+  });
+
+  it('does not show the absolute path of a local source, also after a cancel', async () => {
+    await put('one/a.txt', 'A');
+    const deleting = closedGate();
+    jest.spyOn(fs, 'unlink').mockImplementationOnce(async (p) => {
+      await deleting.pass();
+      throw Object.assign(new Error(`EACCES: unlink ${p}`), { code: 'EACCES', syscall: 'unlink', path: p });
+    });
+    const id = await start('local:local-0', 'local:local-1', ['a.txt']);
+    await deleting.reached;
+    await cancel(id);
+    deleting.open();
+    await cleanup(id);
+    expect(await fileOf(id, 'a.txt')).toMatchObject({
+      status: 'failed',
+      error: '"a.txt" was copied, but its source could not be removed: access was denied',
+    });
+    expect(await stored()).toEqual({ 'one/a.txt': 'A', 'two/a.txt': 'A' });
   });
 });
 
@@ -347,5 +395,159 @@ describe('several jobs or entries for the same destination', () => {
     await finished(id);
     await cleanup(id);
     expect(await stored()).toEqual({ 'two/a.txt': 'A' });
+  });
+
+  it('protects a moved file after its own job is forgotten, without keeping that job', async () => {
+    const first = await cancelledCopy();
+    // As if the first job were still running: it was cancelled only now
+    const job = transferQueue.getJob(first)!;
+    job.completedAt = undefined;
+    const second = await start('s3:s3-source', 's3:s3-dest', ['a.txt']);
+    await finished(second);
+
+    const now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now + 2 * 60 * 60 * 1000);
+    await put('s3-source/other.txt', 'O');
+    await finished(await start('s3:s3-source', 's3:s3-other', ['other.txt']));
+    expect(transferQueue.getJob(second)).toBeUndefined();
+
+    expect(await cleanup(first)).toMatchObject({ remaining: 1 });
+    expect((await stored())['s3-dest/a.txt']).toBe('A');
+  });
+
+  it('recognizes one volume behind two locations', async () => {
+    // Stands for a volume that is mounted twice: both folders have the same device and inode
+    const stat = fs.stat;
+    jest.spyOn(fs, 'stat').mockImplementation(((p: string, options: object) =>
+      stat(p === path.join(mockRoot, 'two') ? path.join(mockRoot, 'one') : p, options as never)) as never);
+    await put('s3-source/a.txt', 'A');
+    await put('s3-source/slow.txt', 'SLOW');
+    const slow = closedGate();
+    before['get s3-source/slow.txt'] = slow.pass;
+    const first = await start('s3:s3-source', 'local:local-0', ['a.txt', 'slow.txt'], { deleteSource: false });
+    await slow.reached;
+    await moved(first, 'a.txt');
+    await cancel(first);
+    slow.open();
+    await finished(await start('s3:s3-source', 'local:local-1', ['a.txt']));
+
+    await cleanup(first);
+    expect((await stored())['one/a.txt']).toBe('A');
+  });
+
+  it('removes a copy again when the file was moved there and away before', async () => {
+    await put('s3-source/a.txt', 'A');
+    await finished(await start('s3:s3-source', 's3:s3-dest', ['a.txt']));
+    await finished(await start('s3:s3-dest', 's3:s3-source', ['a.txt']));
+    const id = await cancelledCopy();
+    expect(await cleanup(id)).toMatchObject({ remaining: 0 });
+    expect(await stored()).toEqual({ 's3-source/a.txt': 'A', 's3-source/slow.txt': 'SLOW' });
+  });
+});
+
+describe('a file that is written where another move removes its source', () => {
+  /** Moves "OLD" away from s3-b, with the delete of its source under way */
+  async function movingAway(): Promise<{ id: string; deleting: Gate }> {
+    await put('s3-b/a.txt', 'OLD');
+    const deleting = closedGate();
+    before['delete s3-b/a.txt'] = deleting.pass;
+    const id = await start('s3:s3-b', 's3:s3-c', ['a.txt']);
+    await deleting.reached;
+    return { id, deleting };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+
+  it.each([['move', true], ['copy', false]])('is not deleted: %s', async (_name, deleteSource) => {
+    const { id, deleting } = await movingAway();
+    await put('s3-a/a.txt', 'NEW');
+    const second = await start('s3:s3-a', 's3:s3-b', ['a.txt'], { deleteSource });
+    await settle();
+    deleting.open();
+    await Promise.all([finished(id), finished(second)]);
+    expect(await stored()).toMatchObject({ 's3-b/a.txt': 'NEW', 's3-c/a.txt': 'OLD' });
+  });
+
+  it('is not deleted after the move was cancelled', async () => {
+    const { id, deleting } = await movingAway();
+    await cancel(id);
+    await put('s3-a/a.txt', 'NEW');
+    const second = await start('s3:s3-a', 's3:s3-b', ['a.txt']);
+    await settle();
+    deleting.open();
+    await finished(second);
+    expect(await stored()).toEqual({ 's3-b/a.txt': 'NEW', 's3-c/a.txt': 'OLD' });
+  });
+
+  it('is not deleted: Hugging Face import', async () => {
+    const { deleting } = await movingAway();
+    jest.spyOn(https, 'request').mockImplementation(((options: { path: string }, respond: (res: unknown) => void) => {
+      const isInfo = options.path.startsWith('/api/');
+      const text = isInfo ? JSON.stringify({ siblings: [{ rfilename: 'a.txt' }] }) : 'MODEL';
+      const response = Object.assign(Readable.from([Buffer.from(text)]), {
+        statusCode: 200, headers: { 'content-length': String(text.length) },
+      });
+      return { on: () => undefined, end: () => respond(response) };
+    }) as never);
+    const { jobId } = (await app.inject({
+      method: 'POST', url: '/api/objects/huggingface-import',
+      payload: { modelId: 'o/m', destinationType: 's3', bucketName: 's3-b', prefix: '.' },
+    })).json();
+    await settle();
+    deleting.open();
+    await finished(jobId);
+    expect(await stored()).toEqual({ 's3-b/a.txt': 'MODEL', 's3-c/a.txt': 'OLD' });
+  });
+
+  it('does not deadlock when files are moved in both directions', async () => {
+    const names = ['1', '2', '3', '4', '5', '6'];
+    for (const n of names) await put(`one/${n}`, n);
+    for (const n of names) await put(`two/${n}`, n);
+    await Promise.all([
+      start('local:local-0', 'local:local-1', names),
+      start('local:local-1', 'local:local-0', [...names].reverse()),
+    ].map(async (id) => finished(await id)));
+    expect(new Set(Object.values(await stored()))).toEqual(new Set(names));
+  });
+});
+
+describe('waiting for a path', () => {
+  it('leaves the queue to other files, and can be cancelled at once', async () => {
+    const names = ['1', '2', '3', '4', '5'];
+    for (const n of names) await put(`s3-source/${n}`, n);
+    const stuck = closedGate();
+    before['copy s3-dest/1'] = stuck.pass;
+    const first = await start('s3:s3-source', 's3:s3-dest', ['1']);
+    await stuck.reached;
+
+    // As many as the queue runs at once
+    const waiting = await start('s3:s3-source', 's3:s3-dest', ['1', '1', '1', '1']);
+    const other = await start('s3:s3-source', 's3:s3-other', ['5']);
+    await finished(other);
+    expect((await progress(other)).status).toBe('completed');
+    expect((await progress(waiting)).files.map((f: { status: string }) => f.status)).toEqual(Array(4).fill('pending'));
+
+    await cancel(waiting);
+    expect((await progress(waiting)).cancelledFiles).toBe(4);
+    stuck.open();
+    await finished(first);
+    expect(await cleanup(waiting)).toMatchObject({ cleaned: 0, remaining: 0 });
+    expect((await stored())['s3-dest/1']).toBe('1');
+  });
+
+  it('does not start a PVC to PVC transfer that was cancelled before', async () => {
+    await put('one/a.txt', 'NEW');
+    await put('two/a.txt', 'OLD');
+    const checking = closedGate();
+    const realpath = fs.realpath;
+    const id = await start('local:local-0', 'local:local-1', ['a.txt']);
+    jest.spyOn(fs, 'realpath').mockImplementation((async (p: string) => {
+      await checking.pass();
+      return realpath(p);
+    }) as never);
+    await checking.reached;
+    await cancel(id);
+    checking.open();
+    await new Promise((r) => setTimeout(r, 200)); // Time to transfer the file
+    expect(await stored()).toEqual({ 'one/a.txt': 'NEW', 'two/a.txt': 'OLD' });
   });
 });

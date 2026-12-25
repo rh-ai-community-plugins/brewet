@@ -10,7 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Cancelling a move no longer deletes the files that were already moved. They stay at the destination, and the dialog now lists which files were moved and which were not ([#209](https://github.com/rh-ai-community-plugins/brewet/issues/209))
-- Moving or copying a file onto itself is now refused with an error. Before, such a move deleted the file
+  - **Update the storage backend of each project**: click the pencil icon (**Edit Brewet configuration**), check the configuration and save it. Until then, cancelling a move in that project leaves all files where they are, and the dialog asks you to check both locations
+- Transfers and Hugging Face imports that use the same file now wait for each other. Before, a move could delete a file that another transfer had just written in place of its source ([#209](https://github.com/rh-ai-community-plugins/brewet/issues/209))
+- Moving or copying a file onto itself is now refused with an error, or skipped if you chose to skip conflicts. Before, such a move deleted the file
+- Cancelling a transfer or a Hugging Face import at the wrong moment no longer blocks later transfers until the storage backend is restarted
+- After a cancelled transfer, the file list is refreshed, and the dialog says when copies may remain at the destination
+- Moving or copying a file whose size cannot be read no longer replaces it with an empty file. That file is now reported as failed, its source is kept, and the other files are still transferred ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
+- A file that changes while it is being transferred between S3 buckets no longer ends up empty or cut short at the destination: its new content is copied, or, above 5 GB, the file is reported as failed and its source is kept ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 
 ## [0.1.2] - 2026-08-03
 

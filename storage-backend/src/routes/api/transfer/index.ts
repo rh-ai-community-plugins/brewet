@@ -23,11 +23,22 @@ import { setupSSE, sendSSEEvent, setupKeepAlive } from '../../../utils/sse';
 import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
 import {
   transferQueue,
+  TransferExecutor,
   TransferFileJob,
   TransferJobDestination,
   TransferProgress,
 } from '../../../utils/transferQueue';
-import { withDestinationLock } from '../../../utils/destinationLock';
+import {
+  destinationKey,
+  lockPaths,
+  noteMove,
+  noteRemoved,
+  noteWrite,
+  pathKey,
+  PathsBusy,
+  StoragePath,
+  whenPathFree,
+} from '../../../utils/transferPaths';
 import { validateBucketName } from '../../../utils/validation';
 
 const LARGE_FOLDER_FILE_THRESHOLD = 1000;
@@ -61,7 +72,8 @@ interface ConflictCheckRequest {
 
 interface ConflictEntry {
   path: string;
-  sourceSize: number;
+  /** null when the size of the source file could not be read */
+  sourceSize: number | null;
   destinationSize: number;
 }
 
@@ -83,12 +95,100 @@ function parseTransferPath(transferPath: string): [string, string, string] {
   return [type, rest.substring(0, slashIdx), rest.substring(slashIdx + 1)];
 }
 
+type SizeLookup = { size: number; etag?: string } | { error: string; code?: string };
+
+interface StorageFailure {
+  name?: string;
+  message?: string;
+  code?: string;
+  path?: string;
+  syscall?: string;
+  $metadata?: { httpStatusCode?: number };
+}
+
+/** A cause worth naming to the user, or undefined when there is nothing plain to say. */
+function plainReason({ name, code, $metadata }: StorageFailure): string | undefined {
+  const httpStatus = $metadata?.httpStatusCode;
+  if (code === 'ENOENT' || httpStatus === 404) return 'the file was not found';
+  if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
+  return undefined;
+}
+
+/** Turns a failed size lookup into a message that is safe to show; the cause is only logged. */
+function failedLookup(filePath: string, err?: unknown): SizeLookup {
+  const failure = (err ?? {}) as StorageFailure;
+  const { name, code, $metadata } = failure;
+  const cause =
+    err === undefined ? 'no size in the response' : code ?? $metadata?.httpStatusCode ?? name;
+  console.warn(`Size lookup failed for ${JSON.stringify(filePath)}: ${cause}`);
+
+  const reason = plainReason(failure) ?? 'its size could not be read';
+  return { error: `"${filePath}" was not transferred: ${reason}`, code };
+}
+
+const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', 'NotFoundError'];
+
+/** Local storage errors hold absolute paths: log them, and give the user a plain message instead. */
+function withPlainLocalErrors(executor: TransferExecutor): TransferExecutor {
+  return async (file, signal, onProgress) => {
+    try {
+      await executor(file, signal, onProgress);
+    } catch (err: unknown) {
+      const failure = err as StorageFailure;
+      const isLocal = failure.path !== undefined || LOCAL_PATH_ERRORS.includes(failure.name ?? '');
+      if ((signal.aborted && !file.sourceRemoval) || !isLocal) throw err;
+
+      console.warn(`Transfer failed for ${JSON.stringify(file.sourcePath)}: ${JSON.stringify(failure.message)}`);
+      const reason = plainReason(failure) ?? `storage error (${failure.code ?? failure.name})`;
+      // The only unlink whose failure gets here is the removal of the source, after the copy
+      const outcome =
+        failure.syscall === 'unlink'
+          ? 'was copied, but its source could not be removed'
+          : 'was not transferred';
+      throw new Error(`"${file.sourcePath}" ${outcome}: ${reason}`);
+    }
+  };
+}
+
+async function lookupS3Size(bucketName: string, key: string): Promise<SizeLookup> {
+  try {
+    const { s3Client } = getS3Config();
+    const head = await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
+    return head.ContentLength === undefined
+      ? failedLookup(key)
+      : { size: head.ContentLength, etag: head.ETag };
+  } catch (err: unknown) {
+    return failedLookup(key, err);
+  }
+}
+
+async function lookupLocalSize(locationId: string, relativePath: string): Promise<SizeLookup> {
+  try {
+    const stats = await fs.stat(await resolveLocalPath(locationId, relativePath));
+    return { size: stats.size };
+  } catch (err: unknown) {
+    return failedLookup(relativePath, err);
+  }
+}
+
+/** A file whose size is unknown enters the job as already failed, so the queue never runs it. */
+function createFileJob(
+  sourcePath: string,
+  destinationPath: string,
+  lookup: SizeLookup,
+): TransferFileJob {
+  const job: TransferFileJob = { sourcePath, destinationPath, size: 0, status: 'pending', loaded: 0 };
+  return 'error' in lookup
+    ? { ...job, status: 'failed', error: lookup.error }
+    : { ...job, size: lookup.size };
+}
+
 async function listS3DirectoryRecursive(
   bucketName: string,
   prefix: string,
-): Promise<{ key: string; size: number }[]> {
+): Promise<{ key: string; lookup: SizeLookup }[]> {
   const { s3Client } = getS3Config();
-  const results: { key: string; size: number }[] = [];
+  const results: { key: string; lookup: SizeLookup }[] = [];
   let token: string | undefined;
 
   do {
@@ -104,7 +204,10 @@ async function listS3DirectoryRecursive(
     if (response.Contents) {
       for (const obj of response.Contents) {
         if (obj.Key && !obj.Key.endsWith('.s3keep')) {
-          results.push({ key: obj.Key, size: obj.Size || 0 });
+          results.push({
+            key: obj.Key,
+            lookup: obj.Size === undefined ? failedLookup(obj.Key) : { size: obj.Size },
+          });
         }
       }
     }
@@ -122,8 +225,8 @@ async function listS3DirectoryRecursive(
 async function listLocalDirectoryRecursive(
   locationId: string,
   basePath: string,
-): Promise<{ relativePath: string; size: number }[]> {
-  const results: { relativePath: string; size: number }[] = [];
+): Promise<{ relativePath: string; lookup: SizeLookup }[]> {
+  const results: { relativePath: string; lookup: SizeLookup }[] = [];
 
   async function recurse(currentRelative: string): Promise<void> {
     const absolutePath = await resolveLocalPath(locationId, currentRelative || '.');
@@ -138,9 +241,10 @@ async function listLocalDirectoryRecursive(
         if (results.length >= MAX_EXPANDED_FILES) {
           throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }
-        const childAbsolute = await resolveLocalPath(locationId, childRelative);
-        const stats = await fs.stat(childAbsolute);
-        results.push({ relativePath: childRelative, size: stats.size });
+        results.push({
+          relativePath: childRelative,
+          lookup: await lookupLocalSize(locationId, childRelative),
+        });
       }
     }
   }
@@ -172,13 +276,7 @@ async function expandItemsToFiles(
         for (const f of s3Files) {
           const relPath = f.key.substring(prefix.length);
           if (!relPath) continue;
-          files.push({
-            sourcePath: f.key,
-            destinationPath: path.posix.join(item.path, relPath),
-            size: f.size,
-            status: 'pending',
-            loaded: 0,
-          });
+          files.push(createFileJob(f.key, path.posix.join(item.path, relPath), f.lookup));
         }
         // For S3-source transfers, create .s3keep markers for empty S3 source prefixes
         if (destType === 's3' && s3Files.length === 0) {
@@ -188,19 +286,16 @@ async function expandItemsToFiles(
             size: 0,
             status: 'pending',
             loaded: 0,
+            isFolderMarker: true,
           });
         }
       } else {
         const localFiles = await listLocalDirectoryRecursive(sourceLocationId, itemPath);
         for (const f of localFiles) {
           const relPath = itemPath ? f.relativePath.substring(itemPath.length + 1) : f.relativePath;
-          files.push({
-            sourcePath: f.relativePath,
-            destinationPath: path.posix.join(item.path, relPath || f.relativePath),
-            size: f.size,
-            status: 'pending',
-            loaded: 0,
-          });
+          files.push(
+            createFileJob(f.relativePath, path.posix.join(item.path, relPath || f.relativePath), f.lookup),
+          );
         }
         // For local→S3 transfers, create .s3keep markers for empty local directories
         if (destType === 's3' && localFiles.length === 0) {
@@ -210,41 +305,16 @@ async function expandItemsToFiles(
             size: 0,
             status: 'pending',
             loaded: 0,
+            isFolderMarker: true,
           });
         }
       }
     } else {
-      let size = 0;
-      if (sourceType === 's3') {
-        const { s3Client } = getS3Config();
-        try {
-          const head = await s3Client.send(
-            new HeadObjectCommand({
-              Bucket: sourceLocationId,
-              Key: itemPath,
-            }),
-          );
-          size = head.ContentLength || 0;
-        } catch {
-          size = 0;
-        }
-      } else {
-        try {
-          const absPath = await resolveLocalPath(sourceLocationId, itemPath);
-          const stats = await fs.stat(absPath);
-          size = stats.size;
-        } catch {
-          size = 0;
-        }
-      }
-
-      files.push({
-        sourcePath: itemPath,
-        destinationPath: item.path,
-        size,
-        status: 'pending',
-        loaded: 0,
-      });
+      const lookup =
+        sourceType === 's3'
+          ? await lookupS3Size(sourceLocationId, itemPath)
+          : await lookupLocalSize(sourceLocationId, itemPath);
+      files.push(createFileJob(itemPath, item.path, lookup));
     }
   }
 
@@ -280,6 +350,10 @@ async function retryNetworkOperation<T>(
   throw new Error('Retries exhausted');
 }
 
+function sourceChangedMessage(file: TransferFileJob): string {
+  return `"${file.sourcePath}" was not transferred: the file changed during the transfer`;
+}
+
 async function transferS3ToS3(
   file: TransferFileJob,
   signal: AbortSignal,
@@ -294,7 +368,7 @@ async function transferS3ToS3(
   await retryNetworkOperation(async () => {
     if (signal.aborted) throw new Error('Cancelled');
 
-    if (file.size === 0) {
+    if (file.isFolderMarker) {
       await s3Client.send(
         new PutObjectCommand({
           Bucket: destBucket,
@@ -304,6 +378,7 @@ async function transferS3ToS3(
       );
       onProgress(file.size);
     } else if (file.size <= S3_COPY_SIZE_LIMIT) {
+      // Zero-byte objects are copied too: one that got content since the size lookup keeps it
       await s3Client.send(
         new CopyObjectCommand({
           Bucket: destBucket,
@@ -313,7 +388,17 @@ async function transferS3ToS3(
       );
       onProgress(file.size);
     } else {
-      // Multipart copy for objects > 5 GB (AWS single-part copy limit)
+      // Multipart copy for objects > 5 GB (AWS single-part copy limit).
+      // The byte ranges come from the size lookup, so the source must not change until the last part.
+      const lookupSource = async () => {
+        const lookup = await lookupS3Size(sourceBucket, file.sourcePath);
+        // The code lets retryNetworkOperation recognize network errors
+        if ('error' in lookup) throw Object.assign(new Error(lookup.error), { code: lookup.code });
+        return lookup;
+      };
+      const before = await lookupSource();
+      if (before.size !== file.size) throw new Error(sourceChangedMessage(file));
+
       const createResponse = await s3Client.send(
         new CreateMultipartUploadCommand({
           Bucket: destBucket,
@@ -352,6 +437,11 @@ async function transferS3ToS3(
 
           offset = end + 1;
           partNumber++;
+        }
+
+        const after = await lookupSource();
+        if (after.size !== file.size || after.etag !== before.etag) {
+          throw new Error(sourceChangedMessage(file));
         }
 
         await s3Client.send(
@@ -402,21 +492,11 @@ async function transferS3ToLocal(
     const progressTransform = createProgressTransform(onProgress);
     const writeStream = createWriteStream(destAbsolute);
 
-    const cleanup = () => {
-      s3Body.destroy();
-      progressTransform.destroy();
-      writeStream.destroy();
-    };
-
-    signal.addEventListener('abort', cleanup, { once: true });
-
     try {
-      await pipeline(s3Body, progressTransform, writeStream);
+      await pipeline(s3Body, progressTransform, writeStream, { signal });
     } catch (err: unknown) {
       await fs.unlink(destAbsolute).catch(() => {});
       throw err;
-    } finally {
-      signal.removeEventListener('abort', cleanup);
     }
   }, signal);
 }
@@ -434,7 +514,7 @@ async function transferLocalToS3(
     ? path.posix.join(destPath, file.destinationPath)
     : file.destinationPath;
 
-  if (file.size === 0 && file.sourcePath.endsWith('/')) {
+  if (file.isFolderMarker) {
     await s3Client.send(
       new PutObjectCommand({
         Bucket: destBucket,
@@ -455,15 +535,7 @@ async function transferLocalToS3(
     const progressTransform = createProgressTransform(onProgress);
     const passThrough = new PassThrough();
 
-    const cleanup = () => {
-      readStream.destroy();
-      progressTransform.destroy();
-      passThrough.destroy();
-    };
-
-    signal.addEventListener('abort', cleanup, { once: true });
-
-    const pipelinePromise = pipeline(readStream, progressTransform, passThrough);
+    const pipelinePromise = pipeline(readStream, progressTransform, passThrough, { signal });
 
     const upload = new Upload({
       client: s3Client,
@@ -472,11 +544,7 @@ async function transferLocalToS3(
       params: { Bucket: destBucket, Key: destKey, Body: passThrough },
     });
 
-    try {
-      await Promise.all([pipelinePromise, uploadWithCleanup(upload)]);
-    } finally {
-      signal.removeEventListener('abort', cleanup);
-    }
+    await Promise.all([pipelinePromise, uploadWithCleanup(upload)]);
   }, signal);
 }
 
@@ -503,53 +571,70 @@ async function transferLocalToLocal(
   const progressTransform = createProgressTransform(onProgress);
   const writeStream = createWriteStream(tmpPath);
 
-  const cleanup = () => {
-    readStream.destroy();
-    progressTransform.destroy();
-    writeStream.destroy();
-  };
-
-  signal.addEventListener('abort', cleanup, { once: true });
-
   try {
-    await pipeline(readStream, progressTransform, writeStream);
+    await pipeline(readStream, progressTransform, writeStream, { signal });
     await fs.rename(tmpPath, destAbsolute);
   } catch (err: unknown) {
     await fs.unlink(tmpPath).catch(() => {});
     throw err;
-  } finally {
-    signal.removeEventListener('abort', cleanup);
   }
 }
 
-/** The full destination of a file, the same for every job that writes there */
-async function transferTarget(dest: TransferJobDestination, file: TransferFileJob): Promise<string> {
-  if (dest.type === 's3') {
-    const key = dest.basePath ? path.posix.join(dest.basePath, file.destinationPath) : file.destinationPath;
-    return `s3:${dest.locationId}/${key}`;
-  }
-  return `local:${await resolveLocalPath(dest.locationId, path.join(dest.basePath, file.destinationPath))}`;
+function destinationOf(dest: TransferJobDestination, file: TransferFileJob): StoragePath {
+  const join = dest.type === 's3' ? path.posix.join : path.join;
+  return {
+    type: dest.type,
+    locationId: dest.locationId,
+    path: dest.basePath ? join(dest.basePath, file.destinationPath) : file.destinationPath,
+  };
 }
 
-/** Whether a file would be transferred onto itself. Source and destination have the same storage type */
-async function isSameFile(
-  dest: TransferJobDestination,
-  file: TransferFileJob,
-  sourceLocationId: string,
-): Promise<boolean> {
-  const target = await transferTarget(dest, file);
-  if (dest.type === 's3') return target === `s3:${sourceLocationId}/${file.sourcePath}`;
-
-  // By inode, because one volume can be reached through two locations
-  const [source, existing] = await Promise.all(
-    [await resolveLocalPath(sourceLocationId, file.sourcePath), target.substring('local:'.length)].map((p) =>
-      fs.stat(p).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === 'ENOENT') return undefined;
+/** Whether two names lead to the same local file: a hard link, or a file system that ignores case. */
+async function isSameLocalFile(a: StoragePath, b: StoragePath): Promise<boolean> {
+  const [first, second] = await Promise.all(
+    [a, b].map(async (file) => {
+      try {
+        return await fs.stat(await resolveLocalPath(file.locationId, file.path), { bigint: true });
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw err;
-      }),
-    ),
+      }
+    }),
   );
-  return !!source && !!existing && source.dev === existing.dev && source.ino === existing.ino;
+  return !!first && !!second && first.dev === second.dev && first.ino === second.ino;
+}
+
+/** S3 may still carry out a delete that it did not answer: how long nobody may write to that path */
+const UNANSWERED_DELETE_HOLD_MS = 5000;
+
+class UnansweredDelete extends Error {}
+
+/**
+ * Deletes the source of a moved object. The request is sent only once: if its answer is lost, sending
+ * it again could delete a file that has been written there since.
+ */
+async function deleteS3Source(bucketName: string, key: string): Promise<void> {
+  const command = new DeleteObjectCommand({ Bucket: bucketName, Key: key });
+  command.middlewareStack.add((next) => (args) => next(args), {
+    name: 'retryMiddleware', // Replaces that of the client
+    step: 'finalizeRequest',
+    priority: 'high',
+    override: true,
+  });
+
+  try {
+    await getS3Config().s3Client.send(command);
+  } catch (err: unknown) {
+    const failure = err as StorageFailure;
+    const status = failure.$metadata?.httpStatusCode;
+    console.warn(`Source delete failed for ${JSON.stringify(key)}: ${status ?? failure.code ?? failure.name}`);
+    if (status !== undefined && status < 500) {
+      const reason = plainReason(failure) ?? `storage error (${failure.name ?? status})`;
+      throw new Error(`"${key}" was copied, but its source could not be removed: ${reason}`);
+    }
+    const message = `"${key}" was copied, but it is not known whether its source was removed`;
+    throw status === undefined ? new UnansweredDelete(message) : new Error(message);
+  }
 }
 
 // Best-effort check — not atomic with the subsequent write (TOCTOU). See issue #30.
@@ -635,45 +720,54 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     const conflictResolution = body.conflictResolution || 'overwrite';
 
-    const movedTo = new Set<string>();
     const destination: TransferJobDestination = {
       type: destType as 's3' | 'local',
       locationId: destLocationId,
       basePath: destPath,
-      movedTo,
     };
 
-    const executor = async (
-      file: TransferFileJob,
-      signal: AbortSignal,
-      onProgress: (loaded: number) => void,
-    ): Promise<void> => {
-      const ontoItself =
-        sourceType === destType && (await isSameFile(destination, file, sourceLocationId));
-      if (ontoItself && conflictResolution !== 'rename') {
-        throw new Error('Source and destination are the same file');
-      }
+    const executor: TransferExecutor = async (file, signal, onProgress) => {
+      const source: StoragePath = {
+        type: sourceType as 's3' | 'local',
+        locationId: sourceLocationId,
+        path: file.sourcePath,
+      };
+      const originalDestination = file.destinationPath;
+      let target = await destinationKey(destinationOf(destination, file));
+      const sourceKey = await pathKey(source);
 
-      if (conflictResolution === 'skip') {
-        const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
-        if (exists) {
-          file.status = 'completed';
-          onProgress(file.size);
-          return;
-        }
-      } else if (conflictResolution === 'rename') {
-        const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
-        if (exists || ontoItself) {
-          const ext = path.extname(file.destinationPath);
-          const base = file.destinationPath.substring(0, file.destinationPath.length - ext.length);
-          file.destinationPath = `${base}_${Date.now()}${ext}`;
-        }
-      }
+      const releases = [lockPaths(body.deleteSource ? [sourceKey, target] : [target])];
+      let holdMs = 0;
+      try {
+        const ontoItself =
+          sourceKey === target ||
+          (sourceType === 'local' &&
+            destType === 'local' &&
+            (await isSameLocalFile(source, destinationOf(destination, file))));
 
-      const target = await transferTarget(destination, file);
-      await withDestinationLock(target, async () => {
-        // The job may have been cancelled while this file was waiting
+        if (conflictResolution === 'skip') {
+          const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
+          if (exists || ontoItself) {
+            if (ontoItself) file.cleanup = 'done';
+            onProgress(file.size);
+            return;
+          }
+        } else if (conflictResolution === 'rename') {
+          const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
+          if (exists || ontoItself) {
+            const ext = path.extname(file.destinationPath);
+            const base = file.destinationPath.substring(0, file.destinationPath.length - ext.length);
+            file.destinationPath = `${base}_${Date.now()}${ext}`;
+            target = await destinationKey(destinationOf(destination, file));
+            releases.push(lockPaths([target]));
+          }
+        } else if (ontoItself) {
+          throw new Error(`"${file.sourcePath}" was not transferred: source and destination are the same file`);
+        }
+
+        // Not all transfers below notice that the job was cancelled before they start
         if (signal.aborted) throw new Error('Cancelled');
+        noteWrite(target, file);
 
         if (sourceType === 's3' && destType === 's3') {
           await transferS3ToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
@@ -687,34 +781,33 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
         if (body.deleteSource) {
           await removeSource(file, signal, target);
+          noteRemoved(sourceKey);
         }
-      });
+      } catch (err: unknown) {
+        if (err instanceof PathsBusy) file.destinationPath = originalDestination;
+        if (err instanceof UnansweredDelete) holdMs = UNANSWERED_DELETE_HOLD_MS;
+        throw err;
+      } finally {
+        const release = () => releases.forEach((r) => r());
+        if (holdMs > 0) setTimeout(release, holdMs).unref();
+        else release();
+      }
     };
 
     const removeSource = async (file: TransferFileJob, signal: AbortSignal, target: string): Promise<void> => {
       const absPath = sourceType === 'local' ? await resolveLocalPath(sourceLocationId, file.sourcePath) : '';
 
-      // Nothing may be awaited between this check and the delete: cleanup relies on a cancelled job
-      // never starting to remove another source
+      // Nothing may be awaited between this check and the delete: a cancelled job must not start to
+      // remove another source, since its cleanup may already have run
       if (signal.aborted) throw new Error('Cancelled');
-      file.sourceRemoval = 'started';
-      movedTo.add(target);
+      noteMove(target, file);
 
       try {
-        if (sourceType === 's3') {
-          const { s3Client } = getS3Config();
-          await s3Client.send(new DeleteObjectCommand({
-            Bucket: sourceLocationId,
-            Key: file.sourcePath,
-          }));
-        } else {
-          await fs.unlink(absPath);
-        }
+        await (sourceType === 's3' ? deleteS3Source(sourceLocationId, file.sourcePath) : fs.unlink(absPath));
         file.sourceRemoval = 'done';
       } catch (err: unknown) {
         file.sourceRemoval = 'failed';
-        const reason = err instanceof Error ? err.message : 'Unknown error';
-        throw new Error(`Copied, but removing the source could not be confirmed: ${reason}`);
+        throw err;
       }
     };
 
@@ -724,7 +817,12 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       sourceType === 'local' && destType === 's3' ? 's3-upload' as const :
       'local-upload' as const;
 
-    const jobId = transferQueue.queueJob(transferType, files, executor, destination);
+    const jobId = transferQueue.queueJob(
+      transferType,
+      files,
+      withPlainLocalErrors(executor),
+      destination,
+    );
 
     return reply.send({
       jobId,
@@ -847,58 +945,59 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     let deleted = 0;
     let errors = 0;
+    /** Moved files, whose destination may be the only copy */
     let kept = 0;
+    /** Files that were not moved, but may still have a copy at the destination */
+    let remaining = 0;
 
     const wasWritten = (file: TransferFileJob) =>
       file.status === 'completed' ||
       (file.loaded > 0 && (file.status === 'cancelled' || file.status === 'failed'));
 
-    const cleanFile = async (file: TransferFileJob, target: string): Promise<void> => {
-      if (file.cleaned || !wasWritten(file)) return;
-
-      if (file.sourceRemoval || transferQueue.isMovedTo(target)) {
+    const cleanFile = async (file: TransferFileJob, target: StoragePath): Promise<void> => {
+      if (file.sourceRemoval) {
         kept++;
         return;
       }
-
-      const location = target.substring(target.indexOf(':') + 1);
-      try {
-        if (destination.type === 's3') {
-          const { s3Client } = getS3Config();
-          const Key = location.substring(destination.locationId.length + 1);
-          await s3Client.send(new DeleteObjectCommand({ Bucket: destination.locationId, Key }));
-        } else {
-          await fs.unlink(location);
-        }
-        file.cleaned = true;
-        deleted++;
-      } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          file.cleaned = true;
-          return;
-        }
-        fastify.log.warn({ err, target }, 'Failed to delete a destination file during cleanup');
-        errors++;
+      if (file.cleanup === 'done' || !wasWritten(file)) return;
+      if (file.cleanup === 'keep') {
+        remaining++;
+        return;
       }
+
+      if (target.type === 's3') {
+        const { s3Client } = getS3Config();
+        await s3Client.send(new DeleteObjectCommand({ Bucket: target.locationId, Key: target.path }));
+      } else {
+        await fs.unlink(await resolveLocalPath(target.locationId, target.path));
+      }
+      file.cleanup = 'done';
+      deleted++;
     };
 
-    // The lock makes cleanup wait for a copy or a source delete that is still settling. The files
-    // are handled side by side, so that a slow one does not hold up the others.
+    // Waits for a copy or a source delete that is still settling. The files are handled side by
+    // side, so that a slow one does not hold up the others.
     const limit = transferQueue.getMetadataLimiter();
     await Promise.all(
       job.files.map(async (file) => {
+        const target = destinationOf(destination, file);
         try {
-          const target = await transferTarget(destination, file);
-          await withDestinationLock(target, () => limit(() => cleanFile(file, target)));
+          const key = await limit(() => pathKey(target));
+          await whenPathFree(key, () => limit(() => cleanFile(file, target)));
         } catch (err: unknown) {
           if (!wasWritten(file)) return;
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            file.cleanup = 'done';
+            return;
+          }
           fastify.log.warn({ err, path: file.destinationPath }, 'Failed to clean up a destination file');
           errors++;
+          remaining++;
         }
       }),
     );
 
-    return { cleaned: deleted, errors, kept, jobId };
+    return { cleaned: deleted, errors, kept, remaining, jobId };
   });
 
   // Check for conflicts before transfer
@@ -958,7 +1057,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       if (exists) {
         conflicts.push({
           path: file.destinationPath,
-          sourceSize: file.size,
+          sourceSize: file.status === 'failed' ? null : file.size,
           destinationSize: destSize,
         });
       } else {
