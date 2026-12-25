@@ -156,6 +156,20 @@ describe('a file that is being written to a PVC', () => {
     expect((await t.stored())['two/a.txt']).toBe('NEW');
   });
 
+  it('replaces what a link leads to, or a link that leads nowhere', async () => {
+    await t.put('source/a.txt', 'A');
+    await t.put('source/b.txt', 'B');
+    await t.put('two/real.txt', 'OLD');
+    await fs.symlink('real.txt', path.join(mockRoot, 'two/a.txt'));
+    await fs.symlink('nowhere/b.txt', path.join(mockRoot, 'two/b.txt'));
+    const job = await t.run('s3:source', 'local:local-1', ['a.txt', 'b.txt', MISSING]);
+    expect(await t.cleanup(job.jobId)).toMatchObject({ cleaned: 0, replaced: 2 });
+    expect(await fs.readlink(path.join(mockRoot, 'two/a.txt'))).toBe('real.txt');
+    expect(await fs.readFile(path.join(mockRoot, 'two/real.txt'), 'utf8')).toBe('A');
+    expect((await fs.lstat(path.join(mockRoot, 'two/b.txt'))).isFile()).toBe(true);
+    expect(await fs.readFile(path.join(mockRoot, 'two/b.txt'), 'utf8')).toBe('B');
+  });
+
   it('does not replace a read-only file', async () => {
     await t.put('source/a.txt', 'NEW');
     await t.put('two/a.txt', 'OLD');

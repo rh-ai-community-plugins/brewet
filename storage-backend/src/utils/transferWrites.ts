@@ -103,9 +103,13 @@ async function publish(tempPath: string, absolutePath: string, mayReplace: boole
   if (await publishNewFile(tempPath, absolutePath)) return 'added';
   if (!mayReplace) return 'skipped';
 
-  // As when writing into the file: read-only files are refused, and the permissions stay
-  await fs.access(absolutePath, fs.constants.W_OK);
-  await fs.chmod(tempPath, (await fs.stat(absolutePath)).mode & 0o777);
+  const earlier = await fs.lstat(absolutePath);
+  // Links are resolved in this path, so one that is still here leads nowhere, and is replaced itself
+  if (!earlier.isSymbolicLink()) {
+    // As when writing into the file: read-only files are refused, and the permissions stay
+    await fs.access(absolutePath, fs.constants.W_OK);
+    await fs.chmod(tempPath, earlier.mode & 0o777);
+  }
   await fs.rename(tempPath, absolutePath);
   return 'replaced';
 }
