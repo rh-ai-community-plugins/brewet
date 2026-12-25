@@ -7,12 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Files over 1 MiB that were uploaded to a PVC with any earlier version were cut** to their first 1,048,576 bytes, although the upload was reported as successful. **Upload these files again**, after deleting or renaming the cut copy. Cut files are exactly 1,048,576 bytes long: to list them, run `find <mount path> -type f -size 1048576c` in a terminal of the project's storage backend pod (`brewet-storage-backend`), where the PVCs are mounted. S3 uploads were cut the same way, but only above 20 GB (or `MAX_FILE_SIZE_GB`). Transfers and HuggingFace imports were not affected ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
+- **The storage backend must be updated in every project**: upgrading the plugin does not do it, and a project keeps cutting files until then. In each project, open the Brewet configuration (pencil icon) and save it, which redeploys the storage backend with the image of the installed plugin version. A `MAX_FILE_SIZE_GB` added to that Deployment by hand must then be added again
+
 ### Added
 
 - **No Proxy** field in Settings and in the setup wizard, for the hosts to reach without the proxy. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret; Secrets without it keep working ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
 
 ### Fixed
 
+- The storage backend no longer cuts files over 1 MiB uploaded to a PVC: it stores a file completely or refuses it. Its maximum size (`MAX_FILE_SIZE_GB`, default 20) now applies to PVC and S3 uploads alike, and a larger file is refused with status 413 and a message; before, S3 uploads over it were cut and reported as successful ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
+- An upload that is refused, cancelled or interrupted, or that fails because the disk is full, no longer leaves a partial file on the PVC or an unfinished multipart upload in S3 ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
+- The part size that the storage backend uses for S3 no longer limits uploads, transfers and HuggingFace imports to about 48.8 GiB per file: it now follows the file size. A HuggingFace file whose size is not announced can have up to 156 GiB ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
+- The upload window shows why a file failed, and an upload refused early (for example because the name is taken) gets its answer instead of a connection error. "Brewet is not running" is no longer shown for errors of the storage itself ([#214](https://github.com/rh-ai-community-plugins/brewet/issues/214))
 - `NO_PROXY` and `no_proxy` are no longer ignored: the hosts they list are reached without the proxy, for S3 and HuggingFace, redirects included ([supported entries](docs/user/USER_GUIDE.md#proxy)) ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
 - With a proxy set, S3 services inside the cluster could not be reached. Loopback addresses and in-cluster names (`.svc`, `.cluster.local`, and service names without a dot) are now always reached directly ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
 - With a proxy address that is not valid, requests were sent directly, without the proxy and without telling. They now fail with "The proxy address is not valid", except for hosts that are reached directly, and Settings and the setup wizard refuse to save such an address. Only `http://` and `https://` addresses are accepted: others that used to work, such as `tcp://`, must be changed to `http://` ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))

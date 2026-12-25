@@ -109,6 +109,31 @@ describe('apiClient', () => {
       await expect(apiClient.get('ns', '/test')).rejects.toThrow('Brewet is not running');
     });
 
+    it.each([
+      [
+        'says that Brewet is not running when the BFF cannot reach it',
+        { error: 'Storage backend is unreachable', detail: 'Start the Brewet container first.' },
+        'Brewet is not running. Start Brewet to access storage.',
+      ],
+      [
+        'shows the reason when the storage backend answers 503',
+        { error: 'SlowDown', message: 'An S3 service error occurred' },
+        'An S3 service error occurred',
+      ],
+    ])('%s', async (_name, body, message) => {
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        statusText: 'Service Unavailable',
+        text: () => Promise.resolve(JSON.stringify(body)),
+      });
+
+      const upload = apiClient.uploadFile('ns', '/local/files/local-0/YQ', new File(['a'], 'a'));
+
+      await expect(upload).rejects.toMatchObject({ message, status: 503 });
+      await expect(apiClient.get('ns', '/test')).rejects.toMatchObject({ message, status: 503 });
+    });
+
     it('should throw ApiError with response body for other errors', async () => {
       global.fetch = jest.fn().mockResolvedValue({
         ok: false,
@@ -118,6 +143,22 @@ describe('apiClient', () => {
       });
 
       await expect(apiClient.get('ns', '/test')).rejects.toThrow('Something went wrong');
+    });
+  });
+
+  describe('uploadFile', () => {
+    it('should throw the message of a refused upload', async () => {
+      const message = 'File too large: the maximum upload size is 20.00 GB';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 413,
+        statusText: 'Payload Too Large',
+        text: () => Promise.resolve(JSON.stringify({ error: 'Payload Too Large', message })),
+      });
+
+      const upload = apiClient.uploadFile('ns', '/local/files/local-0/YQ', new File(['a'], 'a'));
+
+      await expect(upload).rejects.toMatchObject({ message, status: 413 });
     });
   });
 

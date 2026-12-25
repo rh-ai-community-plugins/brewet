@@ -18,9 +18,14 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import { getS3Config } from '../../../utils/config';
-import { validatePath as resolveLocalPath } from '../../../utils/localStorage';
+import { isUploadTempFile, validatePath as resolveLocalPath } from '../../../utils/localStorage';
 import { setupSSE, sendSSEEvent, setupKeepAlive } from '../../../utils/sse';
-import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
+import {
+  createProgressTransform,
+  multipartSettings,
+  S3_MAX_PARTS,
+  uploadWithCleanup,
+} from '../../../utils/streamHelpers';
 import {
   transferQueue,
   TransferExecutor,
@@ -237,7 +242,7 @@ async function listLocalDirectoryRecursive(
 
       if (entry.isDirectory()) {
         await recurse(childRelative);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && !isUploadTempFile(entry.name)) {
         if (results.length >= MAX_EXPANDED_FILES) {
           throw new Error(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
         }
@@ -407,6 +412,7 @@ async function transferS3ToS3(
       );
       const uploadId = createResponse.UploadId!;
 
+      const partSize = Math.max(MULTIPART_COPY_PART_SIZE, Math.ceil(file.size / S3_MAX_PARTS));
       const parts: { PartNumber: number; ETag: string }[] = [];
       let offset = 0;
       let partNumber = 1;
@@ -415,7 +421,7 @@ async function transferS3ToS3(
         while (offset < file.size) {
           if (signal.aborted) throw new Error('Cancelled');
 
-          const end = Math.min(offset + MULTIPART_COPY_PART_SIZE - 1, file.size - 1);
+          const end = Math.min(offset + partSize - 1, file.size - 1);
 
           const partResponse = await s3Client.send(
             new UploadPartCopyCommand({
@@ -539,7 +545,7 @@ async function transferLocalToS3(
 
     const upload = new Upload({
       client: s3Client,
-      queueSize: 4,
+      ...multipartSettings(file.size),
       leavePartsOnError: false,
       params: { Bucket: destBucket, Key: destKey, Body: passThrough },
     });
