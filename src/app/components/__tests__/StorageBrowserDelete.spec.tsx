@@ -47,7 +47,17 @@ const fakeBackend = async (url: string, init?: { method?: string }) => {
   await new Promise((resolve) => setTimeout(resolve, 5));
   const path = url.replace('/brewet/api/test-ns', '').split('?')[0];
   if (path === '/buckets') return answer({ buckets: [{ Name: 'my-bucket' }], s3Connected: true });
-  if (path === '/local/locations') return answer({ locations: [] });
+  if (path === '/local/locations') {
+    return answer({ locations: [{ id: 'local-0', name: 'pvc', available: true }] });
+  }
+  if (path === '/local/files/local-0/') {
+    const files = [
+      ['a-link', 'symlink'],
+      ['a-file', 'file'],
+      ['a-folder', 'directory'],
+    ].map(([name, type]) => ({ name, path: name, type }));
+    return answer({ files, totalCount: files.length });
+  }
 
   const name = base64Decode(path.split('/')[3] ?? '');
   if (init?.method === 'DELETE') {
@@ -316,4 +326,40 @@ it.each([
 
   expect(screen.queryByText('Recursive deletion') !== null).toBe(warned);
   expect(screen.getByText(folder ? 'Delete Folder' : 'Delete File')).toBeInTheDocument();
+});
+
+describe('the delete dialog of a PVC', () => {
+  beforeEach(() => {
+    mockParams.locationId = 'local-0';
+  });
+
+  const LINK_NOTE = /not the file or folder it points to/;
+
+  it.each([
+    ['a-link', false, 'Delete Link', true],
+    ['a-file', false, 'Delete File', false],
+    ['a-folder', true, 'Delete Folder', false],
+  ])('says whether the item is a link (%s)', async (name, folder, title, isLink) => {
+    render(<StorageBrowser />);
+    await userEvent.click((await row(name, folder)).getByLabelText(`Delete ${name}`));
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(screen.queryByText(LINK_NOTE) !== null).toBe(isLink);
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await tick(name, folder);
+    await userEvent.click(screen.getByText('Delete Selected'));
+    expect(screen.getByText(title)).toBeInTheDocument();
+    expect(screen.queryByText(LINK_NOTE) !== null).toBe(isLink);
+  });
+
+  it.each([
+    [['a-link', 'a-file'], true],
+    [['a-folder', 'a-file'], false],
+  ])('says whether a selection contains links (%j)', async (names, hasLink) => {
+    render(<StorageBrowser />);
+    for (const name of names) await tick(name, name === 'a-folder');
+    await userEvent.click(screen.getByText('Delete Selected'));
+    expect(screen.getByText('Delete Selected Items')).toBeInTheDocument();
+    expect(screen.queryByText('The selection contains links') !== null).toBe(hasLink);
+  });
 });

@@ -47,7 +47,7 @@ const DeleteConfirmationModal: React.FC<DeleteConfirmationModalProps> = ({
       variant="small"
     >
       <ModalHeader
-        title={`Delete ${target.isDirectory ? 'Folder' : 'File'}`}
+        title={`Delete ${target.isDirectory ? 'Folder' : target.isLink ? 'Link' : 'File'}`}
       />
       <ModalBody>
         {target.isDirectory && (
@@ -59,6 +59,17 @@ const DeleteConfirmationModal: React.FC<DeleteConfirmationModalProps> = ({
             className="pf-v6-u-mb-md"
           >
             All files and subfolders inside this folder will be permanently deleted.
+          </Alert>
+        )}
+        {target.isLink && (
+          <Alert
+            variant="info"
+            title="This item is a link"
+            isInline
+            isPlain
+            className="pf-v6-u-mb-md"
+          >
+            Only the link will be deleted, not the file or folder it points to.
           </Alert>
         )}
         <Content className="pf-v6-u-mb-md">

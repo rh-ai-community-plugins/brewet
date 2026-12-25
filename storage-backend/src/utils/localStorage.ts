@@ -54,7 +54,15 @@ export class ProtectedPathError extends Error {
   }
 }
 
-export async function validatePath(locationId: string, relativePath = ''): Promise<string> {
+/**
+ * Finds a path in a storage location without looking at the filesystem, and refuses one that
+ * leaves the location. The path holds file names, not a URL, so it is taken literally: `%20` is
+ * three characters, and composed and decomposed accents are different names.
+ */
+function locatePath(
+  locationId: string,
+  relativePath: string,
+): { normalizedBase: string; normalizedRelative: string; joinedPath: string } {
   // 1. Parse location index from ID
   const match = locationId.match(/^local-(\d+)$/);
   if (!match) {
@@ -71,45 +79,50 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
 
   const basePath = allowedPaths[index];
 
-  // 3. Decode URL-encoded characters to prevent encoded traversal attacks
-  let decodedPath = relativePath;
-  try {
-    decodedPath = decodeURIComponent(relativePath);
-  } catch {
-    decodedPath = relativePath;
-  }
-
-  // 4. Normalize Unicode to prevent normalization attacks
-  const normalizedUnicode = decodedPath.normalize('NFC');
-
-  // 5. Reject backslashes (Windows-style paths on Linux)
-  if (normalizedUnicode.includes('\\')) {
-    throw new SecurityError('Backslash characters not allowed in paths');
-  }
-
-  // 6. Reject null bytes
-  if (normalizedUnicode.includes('\0')) {
+  // 3. Reject null bytes
+  if (relativePath.includes('\0')) {
     throw new SecurityError('Null bytes not allowed in paths');
   }
 
-  // 7. Normalize and join paths
-  const normalizedBase = path.normalize(basePath);
-  const normalizedRelative = path.normalize(normalizedUnicode || '.');
-
-  // 8. Reject absolute paths in relativePath
-  if (path.isAbsolute(normalizedRelative)) {
-    throw new SecurityError(`Absolute paths not allowed: ${relativePath}`);
+  // 4. Reject backslashes: almost always a Windows path, which would end up as one odd file name
+  if (relativePath.includes('\\')) {
+    throw new SecurityError('Backslash characters not allowed in paths');
   }
 
-  // 9. Join and normalize
+  // 5. Reject absolute paths, and what would be one or a traversal if it were URL-decoded. Only a
+  // check: the decoded path is never used
+  let decodedPath = relativePath;
+  try {
+    decodedPath = path.normalize(decodeURIComponent(relativePath));
+  } catch {
+    // Not percent-encoded
+  }
+  if (path.isAbsolute(decodedPath) || decodedPath.split(path.sep)[0] === '..') {
+    throw new SecurityError(`Path escapes allowed directory: ${relativePath}`);
+  }
+
+  // 6. Normalize and join paths
+  const normalizedBase = path.normalize(basePath);
+  const normalizedRelative = path.normalize(relativePath || '.');
+
   const joinedPath = path.join(normalizedBase, normalizedRelative);
 
-  // 10. Pre-flight check — detect obvious traversal attempts before filesystem access
+  // 7. Pre-flight check — detect obvious traversal attempts before filesystem access
   if (!joinedPath.startsWith(normalizedBase + path.sep) && joinedPath !== normalizedBase) {
     throw new SecurityError(`Path escapes allowed directory: ${relativePath}`);
   }
 
-  // 11. Resolve symlinks and verify final path
+  return { normalizedBase, normalizedRelative, joinedPath };
+}
+
+/**
+ * The path to use for reading and writing: symbolic links are followed, and refused if they lead
+ * out of the location. To remove something, use `validateEntryPath`.
+ */
+export async function validatePath(locationId: string, relativePath = ''): Promise<string> {
+  const { normalizedBase, joinedPath } = locatePath(locationId, relativePath);
+
+  // Resolve symlinks and verify final path
   let resolvedPath: string;
   try {
     resolvedPath = await fs.realpath(joinedPath);
@@ -165,6 +178,24 @@ export async function validatePath(locationId: string, relativePath = ''): Promi
   }
 
   return resolvedPath;
+}
+
+/**
+ * The path to use for removing something: a symbolic link itself, never what it points to. The
+ * folder that holds it is resolved and checked as by `validatePath`.
+ */
+export async function validateEntryPath(locationId: string, relativePath: string): Promise<string> {
+  const { normalizedRelative } = locatePath(locationId, relativePath);
+  const folder = await validatePath(locationId, path.dirname(normalizedRelative));
+  const entryPath = path.join(folder, path.basename(normalizedRelative));
+
+  // "name/" stands for a folder, which may have been replaced by a file
+  if (normalizedRelative.endsWith(path.sep)) {
+    const stats = await fs.lstat(entryPath).catch(() => undefined);
+    if (stats?.isFile()) throw new NotFoundError('Folder not found');
+  }
+
+  return entryPath;
 }
 
 /**
@@ -258,7 +289,8 @@ export async function listDirectory(
             fileEntry.target = await resolveSymlinkTarget(entryPath, basePath);
           }
         } catch {
-          continue;
+          // A link that leads nowhere is still there, and can be deleted. Anything else is gone.
+          if (!entry.isSymbolicLink()) continue;
         }
       }
 
@@ -307,26 +339,37 @@ export async function createDirectory(absolutePath: string): Promise<void> {
 async function refuseStorageLocation(absolutePath: string): Promise<void> {
   const target = path.resolve(absolutePath);
   for (const location of getLocalStoragePaths()) {
-    const root = await fs.realpath(location).catch(() => path.resolve(location));
-    if (root === target) {
-      throw new ProtectedPathError('A storage location cannot be deleted.');
-    }
-    if (root.startsWith(target + path.sep)) {
-      throw new ProtectedPathError('This folder contains a storage location and cannot be deleted.');
+    const root = path.resolve(location);
+    // The location may itself be a symbolic link: neither the link nor its target can be deleted
+    for (const protectedPath of [root, await fs.realpath(location).catch(() => root)]) {
+      if (protectedPath === target) {
+        throw new ProtectedPathError('A storage location cannot be deleted.');
+      }
+      if (protectedPath.startsWith(target + path.sep)) {
+        throw new ProtectedPathError('This folder contains a storage location and cannot be deleted.');
+      }
     }
   }
 }
 
-/** @param absolutePath - Path returned by `validatePath`, so with its symlinks resolved */
+/** Counts a directory and everything in it, without following symbolic links, which can form a loop */
+async function countEntries(directory: string): Promise<number> {
+  let count = 1;
+  for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    count += entry.isDirectory() ? await countEntries(path.join(directory, entry.name)) : 1;
+  }
+  return count;
+}
+
+/** @param absolutePath - Path returned by `validateEntryPath`. A symbolic link is removed, not followed. */
 export async function deleteFileOrDirectory(absolutePath: string): Promise<number> {
   await refuseStorageLocation(absolutePath);
 
   try {
-    const stats = await fs.stat(absolutePath);
+    const stats = await fs.lstat(absolutePath);
 
     if (stats.isDirectory()) {
-      const entries = await fs.readdir(absolutePath, { recursive: true });
-      const count = entries.length + 1;
+      const count = await countEntries(absolutePath);
       await fs.rm(absolutePath, { recursive: true, force: true });
       return count;
     } else {

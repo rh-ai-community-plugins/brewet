@@ -7,6 +7,7 @@ import { base64Decode, decodeName } from '../../../utils/encoding';
 import { sanitizeFilename } from '../../../utils/sanitize';
 import {
   validatePath,
+  validateEntryPath,
   getStorageLocations,
   listDirectory,
   createDirectory,
@@ -242,7 +243,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
   });
 
-  // Delete a file or directory recursively
+  // Delete a file, a directory recursively, or a symbolic link but not its target
   fastify.delete<{
     Params: { locationId: string; '*'?: string };
   }>('/files/:locationId/*', async (req: FastifyRequest, reply: FastifyReply) => {
@@ -251,7 +252,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     try {
       const relativePath = encodedPath ? base64Decode(encodedPath) : '';
-      const absolutePath = await validatePath(locationId, relativePath);
+      const absolutePath = await validateEntryPath(locationId, relativePath);
       const itemCount = await deleteFileOrDirectory(absolutePath);
       return { deleted: true, itemCount };
     } catch (error: any) {

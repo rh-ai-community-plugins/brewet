@@ -27,6 +27,7 @@ import {
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
 import { sanitizeFilename } from '../../../utils/sanitize';
+import { joinS3Key } from '../../../utils/s3Key';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import { createProgressTransform, uploadWithCleanup } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
@@ -865,7 +866,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       const files: TransferFileJob[] = modelFiles.map((f) => ({
         sourcePath: f.rfilename,
-        destinationPath: path.posix.join(prefix, f.rfilename),
+        destinationPath:
+          body.destinationType === 's3'
+            ? joinS3Key(prefix, f.rfilename)
+            : path.posix.join(prefix, f.rfilename),
         size: 0,
         status: 'pending' as const,
         loaded: 0,
@@ -878,7 +882,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       ): Promise<void> => {
         if (signal.aborted) throw new Error('Cancelled');
 
-        const url = `https://huggingface.co/${body.modelId}/resolve/main/${file.sourcePath}`;
+        const urlPath = file.sourcePath.split('/').map(encodeURIComponent).join('/');
+        const url = `https://huggingface.co/${body.modelId}/resolve/main/${urlPath}`;
         const { stream, contentLength } = await downloadFile(url);
         file.size = contentLength;
 

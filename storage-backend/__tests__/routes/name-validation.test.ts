@@ -179,7 +179,7 @@ describe('deleting a storage location', () => {
   const remove = (name: string, location = 'local-0') =>
     request('DELETE', `/local/files/${location}/${encode(name)}`);
 
-  it.each(['.', './', './/', './.', 'dir/..', 'dir/../', 'missing/..', '%2e', '%2E%2F', 'dir%2F..'])(
+  it.each(['.', './', './/', './.', 'dir/..', 'dir/../', 'missing/..'])(
     'is refused for the name "%s"',
     async (name) => {
       const response = await remove(name);
@@ -190,14 +190,22 @@ describe('deleting a storage location', () => {
     },
   );
 
-  it.each(['link', 'link/', 'link/link', 'link/dir/..'])('is refused through a symlink ("%s")', async (name) => {
-    await fs.symlink(root, path.join(root, 'link'));
-
-    expect((await remove(name)).statusCode).toBe(400);
-    // Not tree(), which would follow the link in circles
-    expect((await fs.readdir(root)).sort()).toEqual(['dir', 'link']);
-    expect(await fs.readFile(path.join(root, 'dir/keep.txt'), 'utf8')).toBe('keep');
+  it.each(['%2e', '%2E%2F', 'dir%2F..'])('is not what the literal name "%s" means', async (name) => {
+    expect((await remove(name)).statusCode).toBe(404);
+    expect(await tree()).toEqual(TREE);
   });
+
+  it.each(['link', 'link/', 'link/link', 'link/dir/..'])(
+    'does not happen when a link to it is deleted ("%s")',
+    async (name) => {
+      await fs.symlink(root, path.join(root, 'link'));
+
+      const response = await remove(name);
+
+      expect(response.json()).toEqual({ deleted: true, itemCount: 1 });
+      expect(await tree()).toEqual(TREE);
+    },
+  );
 
   it('is refused for a directory that is or holds another location', async () => {
     await fs.mkdir(path.join(root, 'outer/inner'), { recursive: true });

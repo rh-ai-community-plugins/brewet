@@ -79,13 +79,14 @@ export function transformS3Response(raw: RawS3ListResponse): FileListResponse {
  * Transform a raw local file listing response into a FileListResponse.
  *
  * The storage backend returns FileEntry objects with `{ name, path, type, size?, modified? }`
- * where `type` is 'file' | 'directory' | 'symlink'. This maps `type` to `isDirectory`
- * and `modified` to `lastModified`.
+ * where `type` is 'file' | 'directory' | 'symlink'. This maps `type` to `isDirectory` and
+ * `isLink`, and `modified` to `lastModified`.
  */
 export function transformLocalResponse(raw: RawLocalListResponse): FileListResponse {
   const files: FileInfo[] = raw.files.map((entry) => ({
     name: entry.name,
     isDirectory: entry.type === 'directory',
+    isLink: entry.type === 'symlink' || undefined,
     size: entry.size,
     lastModified: entry.modified,
   }));

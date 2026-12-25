@@ -96,8 +96,20 @@ describe('validateContinuationToken', () => {
     expect(validateContinuationToken('')).toBeTruthy();
   });
 
-  it('rejects tokens over 512 chars', () => {
-    expect(validateContinuationToken('a'.repeat(513))).toBeTruthy();
+  it('accepts whatever characters a key can hold', () => {
+    for (const token of ['a b/c.txt', 'é', '报告/一.txt', '%20&=?#"<>\\', '\x01\t\n', 'v1..2/']) {
+      expect(validateContinuationToken(token)).toBeNull();
+    }
+  });
+
+  it('limits the length to 4096 bytes', () => {
+    expect(validateContinuationToken('a'.repeat(4096))).toBeNull();
+    expect(validateContinuationToken('a'.repeat(4097))).toBeTruthy();
+    expect(validateContinuationToken('é'.repeat(2049))).toBeTruthy();
+  });
+
+  it('rejects a repeated parameter', () => {
+    expect(validateContinuationToken(['a', 'b'] as unknown as string)).toBeTruthy();
   });
 
   it('accepts valid base64-like tokens', () => {
@@ -119,10 +131,11 @@ describe('validateAndDecodePrefix', () => {
     expect(result.error).toBeNull();
   });
 
-  it('rejects path traversal in decoded prefix', () => {
-    const encoded = Buffer.from('../../../etc/passwd').toString('base64');
-    const result = validateAndDecodePrefix(encoded);
-    expect(result.error).toBeTruthy();
+  it('accepts dots anywhere, since a prefix is not a path', () => {
+    for (const prefix of ['v1..2/', 'a../b/', '..a/', '.../', 'a/../b/', '../']) {
+      const encoded = Buffer.from(prefix).toString('base64url');
+      expect(validateAndDecodePrefix(encoded)).toEqual({ decoded: prefix, error: null });
+    }
   });
 
   it('rejects null bytes in decoded prefix', () => {
