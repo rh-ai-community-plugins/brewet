@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Requests to the storage backend with an empty or unreadable name are now refused. Such a delete request removed everything in the bucket or PVC. The UI never sent such names. S3 files and folders can no longer be named exactly `.` or `..`. A storage location itself can no longer be deleted either ([#213](https://github.com/rh-ai-community-plugins/brewet/issues/213))
 - Moving or copying a file whose size cannot be read no longer replaces it with an empty file. That file is now reported as failed, its source is kept, and the other files are still transferred ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 - A file that changes while it is being transferred between S3 buckets no longer ends up empty or cut short at the destination: its new content is copied, or, above 5 GB, the file is reported as failed and its source is kept ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
+- Downloading a file from a PVC returned an empty file. The whole file is sent again, and PNG, JPEG and other images from a PVC can be previewed ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
+- Downloading an S3 file whose name has, for example, Chinese or Cyrillic characters or an emoji failed with an error. Downloads now keep the exact name, for S3 and for PVCs ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
+- When a PVC file cannot be read to the end, or becomes shorter while it is sent, the storage backend now breaks the connection instead of leaving the download incomplete without a sign. A file that grows meanwhile is sent as it was at the start ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
+- Opening, downloading or listing something on a PVC that does not exist, cannot be read, is of the wrong kind or is too large now gives a plain message with the reason and the matching status code ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
+- SVG files can now be previewed ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
 
 ## [0.1.2] - 2026-08-03
 

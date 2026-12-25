@@ -1,25 +1,25 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { promises as fs, createWriteStream, ReadStream } from 'fs';
+import { promises as fs, createWriteStream } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { Transform } from 'stream';
 import { base64Decode, decodeName } from '../../../utils/encoding';
-import { sanitizeFilename } from '../../../utils/sanitize';
+import { attachmentDisposition } from '../../../utils/sanitize';
 import {
   validatePath,
   getStorageLocations,
   listDirectory,
   createDirectory,
   deleteFileOrDirectory,
-  getFileMetadata,
-  streamFile,
-  checkFileSize,
+  openFile,
   SecurityError,
   NotFoundError,
   PermissionError,
   StorageError,
   ProtectedPathError,
+  WrongTypeError,
 } from '../../../utils/localStorage';
+import { sendStream } from '../../../utils/streamHelpers';
 import { getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
 
@@ -27,7 +27,7 @@ function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof SecurityError) {
     return reply.code(403).send({ error: 'Forbidden', message: error.message });
   }
-  if (error instanceof ProtectedPathError) {
+  if (error instanceof ProtectedPathError || error instanceof WrongTypeError) {
     return reply.code(400).send({ error: 'Bad Request', message: error.message });
   }
   if (error instanceof NotFoundError) {
@@ -206,10 +206,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     try {
       const relativePath = encodedPath ? base64Decode(encodedPath) : '';
       const absolutePath = await validatePath(locationId, relativePath);
-      await checkFileSize(absolutePath);
-      const stream = await streamFile(absolutePath) as ReadStream;
-      reply.raw.on('close', () => { stream.destroy(); });
-      return stream;
+      const { stream, size } = await openFile(absolutePath);
+      return sendStream(reply.header('Content-Length', size), stream);
     } catch (error: any) {
       return handleError(error, reply, req);
     }
@@ -225,18 +223,13 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     try {
       const relativePath = encodedPath ? base64Decode(encodedPath) : '';
       const absolutePath = await validatePath(locationId, relativePath);
-      await checkFileSize(absolutePath);
-
-      const metadata = await getFileMetadata(absolutePath);
-      const stream = await streamFile(absolutePath) as ReadStream;
-
-      reply.raw.on('close', () => { stream.destroy(); });
+      const { stream, size } = await openFile(absolutePath);
 
       reply
         .type('application/octet-stream')
-        .header('Content-Disposition', `attachment; filename="${sanitizeFilename(metadata.name)}"`)
-        .header('Content-Length', metadata.size || 0)
-        .send(stream);
+        .header('Content-Disposition', attachmentDisposition(path.basename(absolutePath)))
+        .header('Content-Length', size);
+      return sendStream(reply, stream);
     } catch (error: any) {
       return handleError(error, reply, req);
     }
