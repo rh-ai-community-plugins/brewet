@@ -1,4 +1,6 @@
 import { promises as fsPromises } from 'fs';
+import os from 'os';
+import path from 'path';
 import {
   TransferQueue,
   TransferFileJob,
@@ -112,38 +114,30 @@ describe('TransferQueue', () => {
     });
 
     it('cleans up partial files when executor handles abort', async () => {
-      const tmpDir = '/tmp/test-storage';
-      await fsPromises.mkdir(tmpDir, { recursive: true });
-      const tmpFile = `${tmpDir}/abort-test-${Date.now()}.tmp`;
+      const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'brewet-abort-test-'));
+      const tmpFile = path.join(tmpDir, 'partial.tmp');
+      let written = () => {};
+      let cleaned = () => {};
+      const isWritten = new Promise<void>((resolve) => { written = resolve; });
+      const isCleaned = new Promise<void>((resolve) => { cleaned = resolve; });
 
-      const writingExecutor: TransferExecutor = async (_file, signal, onProgress) => {
+      const jobId = queue.queueJob('s3-download', makeFiles(1), async (_file, signal) => {
         await fsPromises.writeFile(tmpFile, 'partial content');
-        onProgress(10);
-
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, 5000);
-          signal.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('Cancelled'));
-          }, { once: true });
-        });
-      };
-
-      const files = makeFiles(1);
-      const jobId = queue.queueJob('s3-download', files, async (file, signal, onProgress) => {
-        try {
-          await writingExecutor(file, signal, onProgress);
-        } catch {
-          await fsPromises.unlink(tmpFile).catch(() => {});
-          throw new Error('Cancelled');
-        }
+        const aborted = new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+        written();
+        await aborted;
+        await fsPromises.unlink(tmpFile);
+        cleaned();
+        throw new Error('Cancelled');
       }, makeDestination());
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await isWritten;
+      await fsPromises.access(tmpFile);
       queue.cancelJob(jobId);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await isCleaned;
 
       await expect(fsPromises.access(tmpFile)).rejects.toThrow();
+      await fsPromises.rm(tmpDir, { recursive: true });
     });
 
     it('returns false for already completed job', async () => {
