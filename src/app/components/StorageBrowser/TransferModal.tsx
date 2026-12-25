@@ -32,6 +32,7 @@ import { buildTransferPath } from '~/app/utils/transferUtils';
 import type {
   StorageLocation,
   FileInfo,
+  TransferFileJob,
   TransferProgress,
   TransferRequest,
   ConflictCheckResult,
@@ -51,6 +52,40 @@ interface TransferModalProps {
   onComplete: () => void;
 }
 
+const MAX_LISTED_FILES = 100;
+
+const fileCount = (n: number) => `${n} file${n !== 1 ? 's' : ''}`;
+
+/** What a cancelled move did to its files */
+const groupMovedFiles = (files: TransferFileJob[]) => ({
+  moved: files.filter((f) => f.sourceRemoval === 'done'),
+  unconfirmed: files.filter((f) => f.sourceRemoval && f.sourceRemoval !== 'done'),
+  notMoved: files.filter((f) => !f.sourceRemoval),
+});
+
+const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ title, files }) =>
+  files.length > 0 ? (
+    <>
+      <Content component="h3" className="pf-v6-u-mt-md">
+        {title}
+      </Content>
+      {/* Focusable, so that the keyboard can scroll it */}
+      <div className="transfer-modal__conflict-list" role="region" aria-label={title} tabIndex={0}>
+        <List>
+          {files.slice(0, MAX_LISTED_FILES).map((f, i) => (
+            <ListItem key={i}>{f.destinationPath}</ListItem>
+          ))}
+          {files.length > MAX_LISTED_FILES && <ListItem>and {files.length - MAX_LISTED_FILES} more</ListItem>}
+        </List>
+      </div>
+    </>
+  ) : null;
+
+/**
+ * Cleanup of the copies that a cancelled transfer leaves at the destination. 'unsupported': not
+ * done, because the storage backend of the project is too old to spare the files that were moved.
+ */
+type CleanupState = 'running' | 'done' | 'incomplete' | 'unsupported';
 
 const TransferModal: React.FC<TransferModalProps> = ({
   namespace,
@@ -82,6 +117,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  const [cleanupState, setCleanupState] = useState<CleanupState>('running');
   const [isCancelling, setIsCancelling] = useState(false);
   const [isStartingTransfer, setIsStartingTransfer] = useState(false);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -168,6 +204,36 @@ const TransferModal: React.FC<TransferModalProps> = ({
     [source, destLocation, destPath, items, deleteSource],
   );
 
+  const cleanUpCancelled = useCallback(
+    async (cancelled: TransferProgress) => {
+      const { jobId: id } = cancelled;
+      const update = (state: CleanupState) => mountedRef.current && setCleanupState(state);
+
+      if (deleteSource && !cancelled.cleanupKeepsMovedFiles) {
+        update('unsupported');
+      } else {
+        update('running');
+        try {
+          const result = await storageService.cleanupTransfer(namespace, id);
+          update((result.remaining ?? result.errors) > 0 ? 'incomplete' : 'done');
+        } catch {
+          update('incomplete');
+        }
+        if (deleteSource) {
+          // The last files may still have been moving when the job was cancelled: ask how that ended
+          try {
+            const final = await storageService.getTransferProgress(namespace, id);
+            if (mountedRef.current) setProgress(final);
+          } catch {
+            // Those files then stay listed as not confirmed
+          }
+        }
+      }
+      transferEmitter.emit('transfer:cancelled', { jobId: id });
+    },
+    [namespace, deleteSource],
+  );
+
   const startTransfer = useCallback(
     async (resolution: ConflictResolution) => {
       const request = buildRequest(resolution);
@@ -208,8 +274,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
                 onComplete();
               } else if (data.status === 'cancelled') {
-                storageService.cleanupTransfer(namespace, result.jobId).catch(() => undefined);
-                transferEmitter.emit('transfer:cancelled', { jobId: result.jobId });
+                cleanUpCancelled(data);
               }
             }
           } catch {
@@ -236,8 +301,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                     transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
                     onComplete();
                   } else if (status.status === 'cancelled') {
-                    storageService.cleanupTransfer(namespace, result.jobId).catch(() => undefined);
-                    transferEmitter.emit('transfer:cancelled', { jobId: result.jobId });
+                    cleanUpCancelled(status);
                   }
                 } else {
                   schedulePoll();
@@ -260,7 +324,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
         if (mountedRef.current) setIsStartingTransfer(false);
       }
     },
-    [namespace, buildRequest, destLocation, onComplete],
+    [namespace, buildRequest, destLocation, onComplete, cleanUpCancelled],
   );
 
   const handleCheckConflicts = useCallback(async () => {
@@ -552,6 +616,55 @@ const TransferModal: React.FC<TransferModalProps> = ({
     </>
   );
 
+  const cancelledFiles = useMemo(() => groupMovedFiles(progress?.files ?? []), [progress]);
+
+  const renderCancelled = ({ completedFiles, totalFiles }: TransferProgress) => {
+    if (cleanupState === 'unsupported') {
+      return (
+        <>
+          <p>
+            Brewet cannot tell which files were moved, because this project runs an older storage backend. Files may
+            be at the source, at the destination, or both: check both locations. Nothing was removed from the
+            destination.
+          </p>
+          <p>
+            To update the storage backend, click &quot;Edit Brewet configuration&quot; (the pencil icon in the
+            toolbar), check the configuration and save it.
+          </p>
+        </>
+      );
+    }
+
+    const { moved, unconfirmed, notMoved } = cancelledFiles;
+    return (
+      <>
+        {deleteSource ? (
+          <>
+            <p>
+              {fileCount(moved.length)} moved to the destination, {fileCount(notMoved.length)} not moved and still at
+              the source.
+            </p>
+            {unconfirmed.length > 0 && (
+              <p>
+                {fileCount(unconfirmed.length)} copied to the destination, but it is not confirmed whether the source
+                was removed.
+              </p>
+            )}
+          </>
+        ) : (
+          <p>
+            {completedFiles} of {totalFiles} files had been copied before the cancellation.
+          </p>
+        )}
+        {cleanupState === 'running' && <p>Removing copies that are no longer needed from the destination...</p>}
+        {cleanupState === 'done' && !deleteSource && <p>The copies were removed from the destination.</p>}
+        {cleanupState === 'incomplete' && (
+          <p>Some copies could not be removed and may still be at the destination.</p>
+        )}
+      </>
+    );
+  };
+
   const renderProgressStep = () => (
     <>
       <ModalBody>
@@ -613,10 +726,19 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'cancelled' && (
               <Alert variant="warning" title="Transfer cancelled" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} of {progress.totalFiles} files were transferred before cancellation.
+                {renderCancelled(progress)}
               </Alert>
             )}
           </div>
+        )}
+
+        {/* Outside the live region, which would read out every name */}
+        {progress?.status === 'cancelled' && deleteSource && cleanupState !== 'unsupported' && (
+          <>
+            <FileNames title="Moved" files={cancelledFiles.moved} />
+            <FileNames title="Check in both locations" files={cancelledFiles.unconfirmed} />
+            <FileNames title="Not moved" files={cancelledFiles.notMoved} />
+          </>
         )}
 
         {transferError && (

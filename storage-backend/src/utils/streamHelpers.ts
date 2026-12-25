@@ -1,6 +1,7 @@
 import { finished, Readable, Transform, TransformCallback } from 'stream';
 import { Upload } from '@aws-sdk/lib-storage';
-import type { FastifyReply } from 'fastify';
+import type { MultipartFile } from '@fastify/multipart';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 
 const DEFAULT_PROGRESS_THRESHOLD = 1024 * 1024; // 1 MB
 
@@ -41,6 +42,77 @@ export function sendStream(reply: FastifyReply, stream: Readable): FastifyReply 
   return reply.send(stream);
 }
 
+/**
+ * Returns the uploaded file of a multipart request, whose stream fails unless all of it arrives.
+ *
+ * On its own, @fastify/multipart ends a file normally at the size limit and only sets a flag
+ * (without a limit it uses Fastify's body limit, 1 MiB). It also reports a body that stops too
+ * early as an error event on the file, possibly before `req.file()` returns, when nobody can be
+ * listening yet. So the listeners are added as soon as the parser announces the file. When the
+ * client goes away it destroys the file without an error, for which `pipeline` can wait for ever
+ * if only the end of the closing boundary is missing.
+ */
+export async function receiveFile(
+  req: FastifyRequest,
+  maxBytes: number,
+  tooLarge: () => Error,
+): Promise<MultipartFile | undefined> {
+  const { raw } = req;
+  const aborted = () => new Error('The client closed the connection');
+  // Nothing would ever arrive from it
+  if (raw.aborted) throw aborted();
+  const { pipe } = raw;
+  raw.pipe = (parser, options) => {
+    raw.pipe = pipe;
+    parser.on('file', (_fieldname: string, file: Readable) => {
+      file.on('error', (err) => file.destroy(err));
+      file.once('limit', () => file.destroy(tooLarge()));
+      const abort = () => file.destroy(aborted());
+      if (raw.aborted) abort();
+      raw.once('aborted', abort);
+      file.once('close', () => raw.off('aborted', abort));
+    });
+    return pipe.call(raw, parser, options) as typeof parser;
+  };
+  return req.file({ limits: { fileSize: maxBytes } });
+}
+
+/**
+ * Reads and drops what is left of a request body, for use before an answer is sent. A client that
+ * is still sending when the connection closes sees a reset instead of the answer.
+ */
+export function discardBody(body: Readable): Promise<void> {
+  // The multipart parser stops reading while its file is not consumed
+  body.unpipe();
+  return new Promise((resolve) => {
+    finished(body, { writable: false }, () => resolve());
+    body.resume();
+  });
+}
+
+const MIB = 1024 * 1024;
+export const S3_MAX_PARTS = 10_000;
+const MIN_PART_SIZE = 5 * MIB;
+const UNKNOWN_SIZE_PART_SIZE = 16 * MIB;
+const MAX_BUFFERED_BYTES = 128 * MIB;
+
+/**
+ * Part size and concurrency of an SDK upload for a body of up to `maxBytes`.
+ *
+ * S3 allows 10,000 parts, so the default 5 MiB parts end at about 48.8 GiB. Every part in flight
+ * is held in memory: larger parts are sent fewer at a time, one at a time above 625 GiB.
+ *
+ * @param maxBytes - Size of the body, or the most it can be. When it is unknown (or 0), 16 MiB
+ *   parts are used: a larger body than 156.25 GiB then fails.
+ */
+export function multipartSettings(maxBytes?: number): { partSize: number; queueSize: number } {
+  const partSize = maxBytes
+    ? Math.max(MIN_PART_SIZE, Math.ceil(maxBytes / S3_MAX_PARTS))
+    : UNKNOWN_SIZE_PART_SIZE;
+  const queueSize = Math.min(4, Math.max(1, Math.floor(MAX_BUFFERED_BYTES / partSize)));
+  return { partSize, queueSize };
+}
+
 export async function uploadWithCleanup(
   upload: Upload,
   onProgress?: (loaded: number) => void,
@@ -57,6 +129,13 @@ export async function uploadWithCleanup(
 
   try {
     await upload.done();
+  } catch (err) {
+    // The SDK gives up its parts when one fails, but not when completing the upload fails, nor
+    // when giving them up fails once. Without an unfinished upload this does nothing.
+    await (upload as unknown as { markUploadAsAborted?: () => Promise<void> })
+      .markUploadAsAborted?.()
+      .catch(() => undefined);
+    throw err;
   } finally {
     upload.removeAllListeners();
   }

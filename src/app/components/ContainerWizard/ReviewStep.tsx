@@ -37,7 +37,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   createError,
 }) => {
   const hasSettings = settings && (
-    settings.hfToken || settings.httpProxy || settings.httpsProxy ||
+    settings.hfToken || settings.httpProxy || settings.httpsProxy || settings.noProxy ||
     settings.maxConcurrentTransfers != null || settings.maxFilesPerPage != null
   );
 
@@ -94,6 +94,12 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
               <DescriptionListGroup>
                 <DescriptionListTerm>HTTPS Proxy</DescriptionListTerm>
                 <DescriptionListDescription>{settings.httpsProxy}</DescriptionListDescription>
+              </DescriptionListGroup>
+            )}
+            {settings.noProxy && (
+              <DescriptionListGroup>
+                <DescriptionListTerm>No Proxy</DescriptionListTerm>
+                <DescriptionListDescription>{settings.noProxy}</DescriptionListDescription>
               </DescriptionListGroup>
             )}
             {settings.maxConcurrentTransfers != null && (
