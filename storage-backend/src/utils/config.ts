@@ -6,6 +6,7 @@ import http from 'http';
 import https from 'https';
 import { HttpProxyAgent } from 'http-proxy-agent';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import { proxiesFor, ProxyConfig, s3Url } from './proxy';
 
 let accessKeyId = process.env.AWS_ACCESS_KEY_ID || '';
 let secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY || '';
@@ -17,6 +18,7 @@ let maxConcurrentTransfers = parseInt(process.env.MAX_CONCURRENT_TRANSFERS || '2
 let maxFilesPerPage = parseInt(process.env.MAX_FILES_PER_PAGE || '100', 10);
 let httpProxy = process.env.HTTP_PROXY || '';
 let httpsProxy = process.env.HTTPS_PROXY || '';
+let noProxy = process.env.NO_PROXY || '';
 
 export const DEFAULT_EPHEMERAL_PATH = '/opt/app-root/src/data';
 
@@ -30,6 +32,12 @@ let maxFileSizeGB: number = parseInt(process.env.MAX_FILE_SIZE_GB || '20', 10);
 if (isNaN(maxFileSizeGB) || maxFileSizeGB <= 0) {
   maxFileSizeGB = 20;
 }
+
+export const getProxyConfig = (): Required<ProxyConfig> => ({
+  httpProxy,
+  httpsProxy,
+  noProxy,
+});
 
 export const initializeS3Client = (): S3Client => {
   const s3ClientOptions: any = {
@@ -54,9 +62,11 @@ export const initializeS3Client = (): S3Client => {
     httpsAgent?: HttpsProxyAgent<string> | https.Agent;
   } = {};
 
-  if (httpProxy) {
+  const proxies = proxiesFor(s3Url(endpoint, region), getProxyConfig());
+
+  if (proxies.httpProxy) {
     try {
-      agentConfig.httpAgent = new HttpProxyAgent<string>(httpProxy);
+      agentConfig.httpAgent = new HttpProxyAgent<string>(proxies.httpProxy);
     } catch {
       // Fall back to standard agent
       agentConfig.httpAgent = new http.Agent(agentOptions);
@@ -65,9 +75,9 @@ export const initializeS3Client = (): S3Client => {
     agentConfig.httpAgent = new http.Agent(agentOptions);
   }
 
-  if (httpsProxy) {
+  if (proxies.httpsProxy) {
     try {
-      agentConfig.httpsAgent = new HttpsProxyAgent<string>(httpsProxy);
+      agentConfig.httpsAgent = new HttpsProxyAgent<string>(proxies.httpsProxy);
     } catch {
       agentConfig.httpsAgent = new https.Agent(agentOptions);
     }
@@ -130,14 +140,15 @@ export const updateHFConfig = (newHfToken: string): void => {
   hfToken = newHfToken;
 };
 
-export const getProxyConfig = (): { httpProxy: string; httpsProxy: string } => ({
-  httpProxy,
-  httpsProxy,
-});
-
-export const updateProxyConfig = (newHttpProxy: string, newHttpsProxy: string): void => {
+/** Without `newNoProxy`, the list of hosts reached directly stays as it is */
+export const updateProxyConfig = (
+  newHttpProxy: string,
+  newHttpsProxy: string,
+  newNoProxy: string = noProxy,
+): void => {
   httpProxy = newHttpProxy;
   httpsProxy = newHttpsProxy;
+  noProxy = newNoProxy;
   const oldClient = s3Client;
   s3Client = initializeS3Client();
   oldClient.destroy();

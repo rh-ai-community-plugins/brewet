@@ -27,6 +27,7 @@ import { HelperText, HelperTextItem } from '@patternfly/react-core';
 import { InfoIcon } from '@patternfly/react-icons';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerRequired } from '~/app/components/ContainerRequired';
+import { NoProxyHelperText } from '~/app/components/NoProxyHelperText';
 import { storageService } from '~/app/services/storageService';
 import { useSettingsTab } from '~/app/hooks/useSettingsTab';
 import type { S3Settings, HuggingFaceSettings, ProxySettings, FileExtensionSettings } from '~/app/types/storage';
@@ -245,7 +246,7 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
     useSettingsTab<ProxySettings>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
-        return { httpProxy: s.httpProxy ?? '', httpsProxy: s.httpsProxy ?? '' };
+        return { httpProxy: s.httpProxy ?? '', httpsProxy: s.httpsProxy ?? '', noProxy: s.noProxy };
       },
       namespace, {}, 'Failed to load proxy settings',
     );
@@ -261,6 +262,7 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
         storageService.patchSettingsSecret(namespace, {
           HTTP_PROXY: settings.httpProxy ?? '',
           HTTPS_PROXY: settings.httpsProxy ?? '',
+          ...(settings.noProxy !== undefined && { NO_PROXY: settings.noProxy }),
         }),
         storageService.updateProxySettings(namespace, settings),
       ]);
@@ -329,6 +331,15 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
           onChange={(_e, v) => setSettings((prev) => ({ ...prev, httpsProxy: v }))}
           placeholder="https://proxy:8443"
         />
+      </FormGroup>
+      <FormGroup label="No Proxy" fieldId="proxy-none">
+        <TextInput
+          id="proxy-none"
+          value={settings.noProxy || ''}
+          onChange={(_e, v) => setSettings((prev) => ({ ...prev, noProxy: v }))}
+          placeholder=".example.com, 10.0.0.0/8"
+        />
+        <NoProxyHelperText />
       </FormGroup>
       <FormGroup label="Test URL" fieldId="proxy-test-url">
         <TextInput

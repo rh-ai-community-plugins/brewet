@@ -121,6 +121,7 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
         storageService.updateProxySettings(selectedProject, {
           httpProxy: settings.httpProxy ?? '',
           httpsProxy: settings.httpsProxy ?? '',
+          noProxy: settings.noProxy,
         }),
         storageService.updateHuggingFaceSettings(selectedProject, {
           hfToken: settings.hfToken ?? '',

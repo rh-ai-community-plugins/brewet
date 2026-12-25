@@ -1,0 +1,132 @@
+import { proxiesFor, s3Url, shouldBypassProxy, withoutCredentials } from '../../src/utils/proxy';
+
+describe('shouldBypassProxy', () => {
+  const original = process.env.no_proxy;
+
+  beforeEach(() => {
+    delete process.env.no_proxy;
+  });
+
+  afterAll(() => {
+    if (original === undefined) delete process.env.no_proxy;
+    else process.env.no_proxy = original;
+  });
+
+  it.each([
+    'http://localhost:9000',
+    'http://LOCALHOST.:9000',
+    'https://127.0.0.1',
+    'http://127.255.0.9:80/path',
+    'http://127.1:9000',
+    'http://[::1]:9000',
+    'http://[::ffff:127.0.0.1]:9000',
+  ])('always skips the proxy for loopback %s', (url) => {
+    expect(shouldBypassProxy(url)).toBe(true);
+  });
+
+  it.each([
+    'http://minio',
+    'http://minio.:9000',
+    'http://minio.my-project.svc:9000',
+    'https://s3.openshift-storage.SVC',
+    'http://minio.my-project.svc.cluster.local:9000',
+    'http://minio.my-project.svc.cluster.local.:9000',
+    'http://pod-0.minio.my-project.svc.cluster.local:9000',
+  ])('always skips the proxy for %s, inside the cluster', (url) => {
+    expect(shouldBypassProxy(url)).toBe(true);
+  });
+
+  it.each([
+    'http://example.com',
+    'http://localhost.example.com',
+    'http://128.0.0.1',
+    'http://10.0.0.1',
+    'http://[::2]',
+    'http://minio.my-project',
+    'http://minio.my-project.svc.example.com',
+    'http://svc.example.com',
+    'http://badcluster.local',
+    'http://cluster.local.example.com',
+    'not a url',
+    'minio:9000',
+    '',
+  ])('uses the proxy for "%s" without NO_PROXY', (url) => {
+    expect(shouldBypassProxy(url)).toBe(false);
+  });
+
+  it.each([
+    ['example.com', 'http://example.com', true],
+    ['example.com', 'https://a.b.EXAMPLE.com.', true],
+    ['.example.com', 'http://example.com', true],
+    ['.example.com', 'http://a.example.com', true],
+    ['*.example.com', 'http://a.example.com', true],
+    ['EXAMPLE.com.', 'http://a.example.com', true],
+    ['example.com', 'http://badexample.com', false],
+    ['a.example.com', 'http://example.com', false],
+    ['other, example.com ,more', 'http://example.com', true],
+    ['other example.com', 'http://example.com', true],
+    ['*', 'https://anything.test', true],
+    ['other,*', 'https://anything.test', true],
+    ['minio.my-project', 'http://minio.my-project:9000', true],
+    ['example.com:8080', 'http://example.com:8080', true],
+    ['example.com:8080', 'http://example.com:8081', false],
+    ['example.com:80', 'http://example.com', true],
+    ['example.com:443', 'https://example.com', true],
+    ['example.com:443', 'http://example.com', false],
+    ['10.1.2.3', 'http://10.1.2.3', true],
+    ['10.1.2.3:9000', 'http://10.1.2.3:9000', true],
+    ['10.1.2.3:9000', 'http://10.1.2.3', false],
+    ['1.2.3', 'http://10.1.2.3', false],
+    ['.2.3', 'http://10.1.2.3', false],
+    ['10.0.0.0/8', 'http://10.200.0.1', true],
+    ['10.0.0.0/8', 'http://11.0.0.1', false],
+    ['10.0.0.0/8', 'http://ten.example.com', false],
+    ['10.0.0.0/33', 'http://10.0.0.1', false],
+    ['10.0.0.0/', 'http://10.0.0.1', false],
+    ['fd00::1', 'http://[fd00:0:0::1]', true],
+    ['[fd00::1]', 'http://[fd00::1]:9000', true],
+    ['[fd00::1]:9000', 'http://[fd00::1]:9000', true],
+    ['[fd00::1]:9000', 'http://[fd00::1]:9001', false],
+    ['fd00::/8', 'http://[fd12::5]', true],
+    ['fd00::/8', 'http://[fe80::5]', false],
+  ])('NO_PROXY=%s and %s', (noProxy, url, expected) => {
+    expect(shouldBypassProxy(url, noProxy)).toBe(expected);
+  });
+
+  it('adds no_proxy to the list, read on every call', () => {
+    expect(shouldBypassProxy('http://lower.test', 'upper.test')).toBe(false);
+    process.env.no_proxy = 'lower.test';
+    expect(shouldBypassProxy('http://lower.test', 'upper.test')).toBe(true);
+    expect(shouldBypassProxy('http://upper.test', 'upper.test')).toBe(true);
+    expect(shouldBypassProxy('http://other.test', 'upper.test')).toBe(false);
+  });
+
+  it('empties both proxies for a bypassed URL only', () => {
+    const proxies = { httpProxy: 'http://a:1', httpsProxy: 'http://b:2' };
+    expect(proxiesFor('http://localhost:9000', proxies)).toEqual({ httpProxy: '', httpsProxy: '' });
+    expect(proxiesFor('https://example.com', { ...proxies, noProxy: 'example.com' })).toEqual({
+      httpProxy: '',
+      httpsProxy: '',
+    });
+    expect(proxiesFor('https://example.com', proxies)).toEqual(proxies);
+  });
+});
+
+describe('s3Url', () => {
+  it('is the endpoint, or the one of AWS if there is none', () => {
+    expect(s3Url('http://minio:9000', 'us-east-1')).toBe('http://minio:9000');
+    expect(s3Url('', 'eu-west-1')).toBe('https://s3.eu-west-1.amazonaws.com');
+    expect(s3Url('', 'cn-north-1')).toBe('https://s3.cn-north-1.amazonaws.com.cn');
+  });
+});
+
+describe('withoutCredentials', () => {
+  it.each([
+    ['http://proxy:8080', 'http://proxy:8080'],
+    ['http://user:pass@proxy:8080', 'proxy:8080'],
+    ['http://token@proxy:8080', 'proxy:8080'],
+    ['http://user:p@ss/w@proxy:99999', 'proxy:99999'],
+  ])('%s is logged as %s', (proxy, expected) => {
+    expect(withoutCredentials(proxy)).toBe(expected);
+  });
+});

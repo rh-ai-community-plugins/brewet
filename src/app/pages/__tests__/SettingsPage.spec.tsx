@@ -333,6 +333,51 @@ describe('SettingsPage', () => {
     });
   });
 
+  describe('No Proxy field', () => {
+    const open = async (noProxy?: string) => {
+      mockStorageService.readSettingsSecret.mockResolvedValue({ httpProxy: 'http://proxy:8080', noProxy });
+      const user = userEvent.setup();
+      await renderSettingsPage();
+      await user.click(screen.getByRole('tab', { name: /^Proxy/i }));
+      const field = await screen.findByLabelText('No Proxy');
+      const save = async () => {
+        await user.click(screen.getByRole('button', { name: /^Save$/i }));
+        await screen.findByText('Proxy settings saved successfully');
+        const [, secret] = mockStorageService.patchSettingsSecret.mock.calls[0];
+        const [, sent] = mockStorageService.updateProxySettings.mock.calls[0];
+        return { secret, sent };
+      };
+      return { user, field, save };
+    };
+
+    it('should show the saved list, and save changes to secret and backend', async () => {
+      const { user, field, save } = await open('.example.com');
+      expect(field).toHaveValue('.example.com');
+
+      await user.type(field, ',10.0.0.0/8');
+      const { secret, sent } = await save();
+
+      expect(secret.NO_PROXY).toBe('.example.com,10.0.0.0/8');
+      expect(sent).toMatchObject({ httpProxy: 'http://proxy:8080', noProxy: '.example.com,10.0.0.0/8' });
+    });
+
+    it('should save an emptied list', async () => {
+      const { user, field, save } = await open('.example.com');
+      await user.clear(field);
+      const { secret, sent } = await save();
+      expect(secret.NO_PROXY).toBe('');
+      expect(sent.noProxy).toBe('');
+    });
+
+    it('should not set the list if it never was and stays empty', async () => {
+      const { field, save } = await open(undefined);
+      expect(field).toHaveValue('');
+      const { secret, sent } = await save();
+      expect('NO_PROXY' in secret).toBe(false);
+      expect(JSON.parse(JSON.stringify(sent))).toEqual({ httpProxy: 'http://proxy:8080', httpsProxy: '' });
+    });
+  });
+
   describe('Transfer Controls tab', () => {
     it('should load transfer settings from secret', async () => {
       const user = userEvent.setup();

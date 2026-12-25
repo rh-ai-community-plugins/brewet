@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
 import { ContainerWizard } from '../ContainerWizard/ContainerWizard';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { useDataConnections } from '~/app/hooks/useDataConnections';
@@ -290,6 +290,51 @@ describe('ContainerWizard', () => {
       await waitFor(() => {
         expect(screen.getByRole('radio', { name: 'my-dc-secret' })).toBeChecked();
       });
+    });
+  });
+
+  describe('No Proxy setting', () => {
+    const next = async () => {
+      await act(async () => { screen.getAllByRole('button', { name: /Next/i })[0].click(); });
+    };
+
+    it('should pass the entered list to the new container, and show it for review', async () => {
+      setupMocks({ containerStatus: 'none' });
+      const { createContainer } = mockUseBrewetContainer();
+      render(<ContainerWizard onClose={jest.fn()} />);
+
+      await next();
+      await next();
+      fireEvent.change(screen.getByLabelText('No Proxy'), { target: { value: '.example.com' } });
+      await next();
+      expect(screen.getByText('.example.com')).toBeInTheDocument();
+      await act(async () => { screen.getByRole('button', { name: /Create/i }).click(); });
+
+      expect(createContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ settings: { noProxy: '.example.com' } }),
+      );
+    });
+
+    it('should keep the saved list when a container is edited', async () => {
+      setupMocks({
+        containerInfo: { name: 'b', namespace: 'test-ns', replicas: 1, readyReplicas: 1, envFrom: [], volumes: [], volumeMounts: [] },
+      });
+      mockStorageService.readSettingsSecret.mockResolvedValue({ noProxy: '.example.com' });
+      const onClose = jest.fn();
+      const { updateContainer } = mockUseBrewetContainer();
+      await act(async () => { render(<ContainerWizard isEditMode onClose={onClose} />); });
+
+      for (let i = 0; i < 3; i++) await next();
+      await act(async () => { screen.getByRole('button', { name: /^(Save|Update|Create)/i }).click(); });
+      await waitFor(() => expect(onClose).toHaveBeenCalled());
+
+      expect(updateContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ settings: { noProxy: '.example.com' } }),
+      );
+      expect(mockStorageService.updateProxySettings).toHaveBeenCalledWith(
+        'test-ns',
+        expect.objectContaining({ noProxy: '.example.com' }),
+      );
     });
   });
 });

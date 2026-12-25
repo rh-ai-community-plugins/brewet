@@ -122,6 +122,7 @@ export interface HuggingFaceSettings {
 export interface ProxySettings {
   httpProxy?: string;
   httpsProxy?: string;
+  noProxy?: string;
 }
 
 export interface FileExtensionSettings {

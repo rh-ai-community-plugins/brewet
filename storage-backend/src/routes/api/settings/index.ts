@@ -17,6 +17,7 @@ import {
   getProxyConfig,
   updateProxyConfig,
 } from '../../../utils/config';
+import { proxiesFor, s3Url } from '../../../utils/proxy';
 import { updateTransferQueueConcurrency } from '../../../utils/transferQueue';
 import {
   getAllowedExtensions,
@@ -73,7 +74,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     let s3ClientTest: S3Client | undefined;
     try {
-      const { httpProxy, httpsProxy } = getProxyConfig();
+      const { httpProxy, httpsProxy } = proxiesFor(s3Url(endpoint, region), getProxyConfig());
       const s3ClientOptions: any = {
         region,
         endpoint,
@@ -141,16 +142,23 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     }
     const hfToken = (body as any).hfToken as string;
     try {
-      const { httpsProxy } = getProxyConfig();
+      const agentsFor = (url: string): { http?: HttpProxyAgent<string>; https?: HttpsProxyAgent<string> } => {
+        const { httpProxy, httpsProxy } = proxiesFor(url, getProxyConfig());
+        if (url.startsWith('https:')) return httpsProxy ? { https: new HttpsProxyAgent(httpsProxy) } : {};
+        return httpProxy ? { http: new HttpProxyAgent(httpProxy) } : {};
+      };
+      const whoAmIUrl = 'https://huggingface.co/api/whoami-v2';
       const axiosOptions: AxiosRequestConfig = {
         headers: { Authorization: `Bearer ${hfToken}` },
         proxy: false,
+        httpsAgent: agentsFor(whoAmIUrl).https,
+        // Decided again for each redirect, as the host changes
+        beforeRedirect: (options) => {
+          options.agents = agentsFor(options.href);
+        },
       };
-      if (httpsProxy) {
-        axiosOptions.httpsAgent = new HttpsProxyAgent(httpsProxy);
-      }
 
-      const response = await axios.get('https://huggingface.co/api/whoami-v2', axiosOptions);
+      const response = await axios.get(whoAmIUrl, axiosOptions);
       reply.send({
         message: 'Connection successful',
         accessTokenDisplayName: response.data.auth?.accessToken?.displayName,
@@ -214,7 +222,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     if (!body || typeof body !== 'object') {
       return reply.code(400).send({ error: 'BadRequest', message: 'Request body is required' });
     }
-    const { httpProxy, httpsProxy } = body as any;
+    const { httpProxy, httpsProxy, noProxy } = body as any;
     if ((httpProxy !== undefined && typeof httpProxy !== 'string') ||
         (httpsProxy !== undefined && typeof httpsProxy !== 'string')) {
       return reply.code(400).send({
@@ -222,8 +230,16 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         message: 'httpProxy and httpsProxy must be strings',
       });
     }
+    if (noProxy !== undefined && typeof noProxy !== 'string') {
+      return reply.code(400).send({ error: 'BadRequest', message: 'noProxy must be a string' });
+    }
     try {
-      updateProxyConfig(httpProxy || '', httpsProxy || '');
+      if (noProxy === undefined) {
+        // Sent by a plugin that does not know this setting: keep the current list
+        updateProxyConfig(httpProxy || '', httpsProxy || '');
+      } else {
+        updateProxyConfig(httpProxy || '', httpsProxy || '', noProxy);
+      }
       reply.send({ message: 'Settings updated successfully' });
     } catch (error) {
       console.error('Failed to update proxy settings:', error);
@@ -275,6 +291,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     if (!body || typeof (body as any).testUrl !== 'string') {
       return reply.code(400).send({ error: 'BadRequest', message: 'testUrl must be a string' });
     }
+    // Always through the given proxy, even for a host that NO_PROXY exempts
     const { httpProxy, httpsProxy, testUrl } = body as any;
 
     try {

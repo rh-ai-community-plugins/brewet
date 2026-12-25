@@ -219,6 +219,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         storageService.updateProxySettings(selectedProject, {
           httpProxy: s.httpProxy ?? '',
           httpsProxy: s.httpsProxy ?? '',
+          noProxy: s.noProxy,
         }),
         storageService.updateHuggingFaceSettings(selectedProject, {
           hfToken: s.hfToken ?? '',

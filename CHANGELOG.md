@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **No Proxy** field in Settings and in the setup wizard, for the hosts to reach without the proxy. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret; Secrets without it keep working ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+
 ### Fixed
 
+- `NO_PROXY` and `no_proxy` are no longer ignored: the hosts they list are reached without the proxy, for S3 and HuggingFace, redirects included ([supported entries](docs/user/USER_GUIDE.md#proxy)) ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+- With a proxy set, S3 services inside the cluster could not be reached. Loopback addresses and in-cluster names (`.svc`, `.cluster.local`, and service names without a dot) are now always reached directly ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
+- Proxy addresses are logged without credentials
 - Moving or copying a file whose size cannot be read no longer replaces it with an empty file. That file is now reported as failed, its source is kept, and the other files are still transferred ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 - A file that changes while it is being transferred between S3 buckets no longer ends up empty or cut short at the destination: its new content is copied, or, above 5 GB, the file is reported as failed and its source is kept ([#210](https://github.com/rh-ai-community-plugins/brewet/issues/210))
 
