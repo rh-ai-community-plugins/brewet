@@ -22,6 +22,7 @@ import { useBrewetContainer, CreateResourceResult } from '~/app/hooks/useBrewetC
 import { storageService } from '~/app/services/storageService';
 import { DataConnection, PvcMount, ContainerConfig, ContainerSettings } from '~/app/types/k8s';
 import { validateMountPath } from '~/app/utils/k8sResources';
+import { isValidProxy } from '~/app/utils/proxy';
 import { DataConnectionStep } from '~/app/components/ContainerWizard/DataConnectionStep';
 import { PvcSelectionStep } from '~/app/components/ContainerWizard/PvcSelectionStep';
 import { ConfigurationStep } from '~/app/components/ContainerWizard/ConfigurationStep';
@@ -91,7 +92,9 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
     });
   }, [pvcMounts]);
 
-  const canSave = !hasMountPathErrors && !isActioning;
+  const hasProxyErrors = !isValidProxy(settings.httpProxy) || !isValidProxy(settings.httpsProxy);
+
+  const canSave = !hasMountPathErrors && !hasProxyErrors && !isActioning;
 
   const handleSave = useCallback(async () => {
     if (!selectedProject || !canSave) return;
@@ -121,6 +124,7 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
         storageService.updateProxySettings(selectedProject, {
           httpProxy: settings.httpProxy ?? '',
           httpsProxy: settings.httpsProxy ?? '',
+          noProxy: settings.noProxy,
         }),
         storageService.updateHuggingFaceSettings(selectedProject, {
           hfToken: settings.hfToken ?? '',
@@ -247,6 +251,7 @@ export const ContainerWizard: React.FC<ContainerWizardProps> = ({
           <WizardStep
             name="Configuration"
             id="configuration"
+            footer={{ isNextDisabled: hasProxyErrors }}
           >
             <ConfigurationStep
               settings={settings}

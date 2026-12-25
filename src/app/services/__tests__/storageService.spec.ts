@@ -614,4 +614,55 @@ describe('transformLocalResponse', () => {
 
     expect(result.files[0].lastModified).toBe('2024-12-25T00:00:00Z');
   });
+
+  describe('settings secret', () => {
+    const encode = (data: Record<string, string>) =>
+      Object.fromEntries(Object.entries(data).map(([key, value]) => [key, btoa(value)]));
+    const stub = (data: Record<string, string>) => {
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ data: encode(data) }),
+      });
+      global.fetch = fetchMock;
+      return fetchMock;
+    };
+    const written = (fetchMock: jest.Mock) => {
+      const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+      return JSON.parse(put[1].body).stringData;
+    };
+
+    it('should tell an empty NO_PROXY from one that was never set', async () => {
+      stub({ NO_PROXY: '.example.com,10.0.0.0/8' });
+      expect((await storageService.readSettingsSecret('test-ns')).noProxy).toBe('.example.com,10.0.0.0/8');
+      stub({ NO_PROXY: '' });
+      expect((await storageService.readSettingsSecret('test-ns')).noProxy).toBe('');
+      stub({ HTTP_PROXY: 'http://proxy:8080' });
+      expect(await storageService.readSettingsSecret('test-ns')).toEqual({ httpProxy: 'http://proxy:8080' });
+    });
+
+    it('should keep NO_PROXY when other settings are saved', async () => {
+      const fetchMock = stub({ NO_PROXY: '.example.com', HTTP_PROXY: 'http://proxy:8080' });
+      await storageService.patchSettingsSecret('test-ns', { HF_TOKEN: 'hf_new' });
+      expect(written(fetchMock)).toMatchObject({
+        HF_TOKEN: 'hf_new',
+        HTTP_PROXY: 'http://proxy:8080',
+        NO_PROXY: '.example.com',
+      });
+    });
+
+    it('should not add NO_PROXY to an existing secret when other settings are saved', async () => {
+      const fetchMock = stub({ HTTP_PROXY: 'http://proxy:8080' });
+      await storageService.patchSettingsSecret('test-ns', { HF_TOKEN: 'hf_new' });
+      expect('NO_PROXY' in written(fetchMock)).toBe(false);
+    });
+
+    it('should save a new or emptied NO_PROXY', async () => {
+      for (const value of ['.other.com', '']) {
+        const fetchMock = stub({ NO_PROXY: '.example.com' });
+        await storageService.patchSettingsSecret('test-ns', { NO_PROXY: value });
+        expect(written(fetchMock).NO_PROXY).toBe(value);
+      }
+    });
+  });
 });

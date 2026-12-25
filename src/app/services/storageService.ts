@@ -460,7 +460,7 @@ class StorageService {
     namespace: string,
     jobId: string,
     signal?: AbortSignal,
-  ): Promise<{ cleaned: number; errors: number; jobId: string }> {
+  ): Promise<{ cleaned: number; errors: number; remaining?: number; jobId: string }> {
     return apiClient.post(namespace, `/transfer/${encodeURIComponent(jobId)}/cleanup`, undefined, signal);
   }
 
@@ -495,6 +495,7 @@ class StorageService {
     if (data.HF_TOKEN) settings.hfToken = decode(data.HF_TOKEN);
     if (data.HTTP_PROXY) settings.httpProxy = decode(data.HTTP_PROXY);
     if (data.HTTPS_PROXY) settings.httpsProxy = decode(data.HTTPS_PROXY);
+    if (typeof data.NO_PROXY === 'string') settings.noProxy = decode(data.NO_PROXY);
     if (data.MAX_CONCURRENT_TRANSFERS) {
       const v = parseInt(decode(data.MAX_CONCURRENT_TRANSFERS), 10);
       if (!isNaN(v)) settings.maxConcurrentTransfers = v;
@@ -523,6 +524,7 @@ class StorageService {
     if ('HF_TOKEN' in stringData) merged.hfToken = stringData.HF_TOKEN;
     if ('HTTP_PROXY' in stringData) merged.httpProxy = stringData.HTTP_PROXY;
     if ('HTTPS_PROXY' in stringData) merged.httpsProxy = stringData.HTTPS_PROXY;
+    if ('NO_PROXY' in stringData) merged.noProxy = stringData.NO_PROXY;
     if ('MAX_CONCURRENT_TRANSFERS' in stringData) {
       merged.maxConcurrentTransfers = parseInt(stringData.MAX_CONCURRENT_TRANSFERS, 10);
     }

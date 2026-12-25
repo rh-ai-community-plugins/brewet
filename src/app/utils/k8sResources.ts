@@ -188,6 +188,7 @@ export function buildSettingsSecret(namespace: string, settings: ContainerSettin
       HF_TOKEN: settings.hfToken ?? '',
       HTTP_PROXY: settings.httpProxy ?? '',
       HTTPS_PROXY: settings.httpsProxy ?? '',
+      ...(settings.noProxy !== undefined && { NO_PROXY: settings.noProxy }),
       MAX_CONCURRENT_TRANSFERS: String(settings.maxConcurrentTransfers ?? 2),
       MAX_FILES_PER_PAGE: String(settings.maxFilesPerPage ?? 100),
       ALLOWED_FILE_EXTENSIONS: settings.allowedFileExtensions ?? '',

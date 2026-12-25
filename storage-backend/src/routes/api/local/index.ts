@@ -2,7 +2,6 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { promises as fs, createWriteStream, ReadStream } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
-import { Transform } from 'stream';
 import { base64Decode, decodeName } from '../../../utils/encoding';
 import { sanitizeFilename } from '../../../utils/sanitize';
 import {
@@ -15,14 +14,17 @@ import {
   getFileMetadata,
   streamFile,
   checkFileSize,
+  uploadTempPath,
+  publishNewFile,
   SecurityError,
   NotFoundError,
   PermissionError,
   StorageError,
   ProtectedPathError,
 } from '../../../utils/localStorage';
-import { getMaxFileSizeBytes } from '../../../utils/config';
+import { formatFileSize, getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
+import { discardBody, receiveFile } from '../../../utils/streamHelpers';
 
 function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof SecurityError) {
@@ -44,6 +46,9 @@ function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
     if (error.message.includes('too large') || error.message.includes('File too large')) {
       return reply.code(413).send({ error: 'Payload Too Large', message: error.message });
     }
+  }
+  if (error.code === 'ENOSPC' || error.code === 'EDQUOT') {
+    return reply.code(507).send({ error: 'Insufficient Storage', message: 'Disk full' });
   }
   if (error.code === 'ENOENT') {
     return reply.code(404).send({ error: 'Not Found', message: 'The requested file or directory was not found.' });
@@ -112,7 +117,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
   // Upload a file with multipart streaming
   fastify.post<{
     Params: { locationId: string; '*'?: string };
-  }>('/files/:locationId/*', async (req: FastifyRequest, reply: FastifyReply) => {
+  }>('/files/:locationId/*', {
+    onSend: (req) => discardBody(req.raw),
+  }, async (req: FastifyRequest, reply: FastifyReply) => {
     const { locationId } = req.params as any;
     const encodedPath = (req.params as any)['*'] || '';
 
@@ -144,9 +151,15 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       const absolutePath = await validatePath(locationId, relativePath);
 
+      const maxSize = getMaxFileSizeBytes();
+
       let data;
       try {
-        data = await req.file();
+        data = await receiveFile(
+          req,
+          maxSize,
+          () => new StorageError(`File too large: the maximum upload size is ${formatFileSize(maxSize)}`),
+        );
       } catch {
         return reply.code(400).send({ error: 'Bad Request', message: 'No file provided' });
       }
@@ -168,27 +181,20 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         // File doesn't exist, continue with upload
       }
 
-      let totalSize = 0;
-      const maxSize = getMaxFileSizeBytes();
-
+      // Write to a temporary file, so that a failed upload leaves nothing under the real name
+      const tempPath = uploadTempPath(absolutePath);
+      let published;
       try {
-        await pipeline(
-          data.file,
-          new Transform({
-            transform(chunk, _encoding, callback) {
-              totalSize += chunk.length;
-              if (totalSize > maxSize) {
-                callback(new StorageError('File too large'));
-              } else {
-                callback(null, chunk);
-              }
-            },
-          }),
-          createWriteStream(absolutePath),
-        );
-      } catch (pipelineError) {
-        try { await fs.unlink(absolutePath); } catch { /* ignore cleanup errors */ }
-        throw pipelineError;
+        await pipeline(data.file, createWriteStream(tempPath, { flags: 'wx' }));
+        published = await publishNewFile(tempPath, absolutePath);
+      } finally {
+        await fs.rm(tempPath, { force: true }).catch((err) => {
+          req.log.warn({ err, tempPath }, 'Could not remove the temporary file of an upload');
+        });
+      }
+
+      if (!published) {
+        return reply.code(409).send({ error: 'Conflict', message: 'File already exists' });
       }
 
       return { uploaded: true, path: relativePath };

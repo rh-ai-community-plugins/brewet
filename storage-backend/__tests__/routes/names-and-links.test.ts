@@ -2,7 +2,7 @@
  * How a name in a request becomes a file or an S3 object (#216), and what happens to symbolic
  * links (#226). Real files, a real HTTP connection, and the real S3 client against a fake S3.
  */
-import { promises as fs } from 'fs';
+import { promises as fs, unlinkSync, writeFileSync } from 'fs';
 import http from 'http';
 import https from 'https';
 import { AddressInfo } from 'net';
@@ -15,6 +15,8 @@ import localRoutes from '../../src/routes/api/local/index';
 import transferRoutes from '../../src/routes/api/transfer/index';
 import { updateLocalStoragePaths, updateS3Config } from '../../src/utils/config';
 import { deleteFileOrDirectory, validateEntryPath } from '../../src/utils/localStorage';
+import * as transferPaths from '../../src/utils/transferPaths';
+import { TransferJob, transferQueue } from '../../src/utils/transferQueue';
 import { FakeS3 } from '../helpers/fakeS3';
 
 const s3 = new FakeS3();
@@ -120,6 +122,10 @@ const OUTSIDE = ['outside/secret.txt', 'one/two/secret.txt', 'one/two/pvc-secret
 
 beforeEach(async () => {
   s3.reset([]);
+  // A new folder can get the inode of a removed one, and with it what is known about its files
+  const { jobs } = transferQueue as unknown as { jobs: Map<string, TransferJob> };
+  transferPaths.forgetWrites(new Set([...jobs.values()].flatMap((job) => job.files)));
+  jobs.clear();
   sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brewet-literal-')));
   root = path.join(sandbox, 'one/two/pvc');
   other = path.join(sandbox, 'one/two/other');
@@ -561,6 +567,180 @@ describe('links inside the location', () => {
   }, 10_000);
 });
 
+describe('links at the destination of a transfer', () => {
+  const isLink = async (name: string) => (await fs.lstat(path.join(root, name))).isSymbolicLink();
+  const start = (body: object) => transfer({ destination: 'local:local-0', ...body });
+
+  beforeEach(async () => {
+    s3.reset(['link', 'target.txt', 'new.txt']);
+    s3.contents = new Map([
+      ['link', 'for the link'],
+      ['target.txt', 'for the target'],
+      ['new.txt', 'new'],
+    ]);
+    await write('target.txt', 'content');
+    await link('target.txt', 'link');
+  });
+
+  it('are written through by a move, and stay', async () => {
+    await write('link', 'moved', other);
+    const job = await start({ source: 'local:local-1', items: [file('link')], deleteSource: true });
+
+    expect(job.status).toBe('completed');
+    expect(await read(root, 'target.txt')).toBe('moved');
+    expect(await isLink('link')).toBe(true);
+    expect(await names(other)).toEqual([]);
+  });
+
+  describe.each([
+    ['a link onto its target', 'alias/target.txt', 'target.txt'],
+    ['a file onto a link to it', 'target.txt', 'alias/target.txt'],
+  ])('moving %s', (_label, from, to) => {
+    const move = (conflictResolution: string) => {
+      const at = (name: string) => path.dirname(name).replace(/^\.$/, '');
+      return transfer({
+        source: `local:local-0/${at(from)}`.replace(/\/$/, ''),
+        destination: `local:local-0/${at(to)}`.replace(/\/$/, ''),
+        items: [file('target.txt')],
+        deleteSource: true,
+        conflictResolution,
+      });
+    };
+    beforeEach(async () => {
+      await write('alias/keep.txt', 'keep');
+      await link('../target.txt', 'alias/target.txt');
+    });
+
+    it.each(['overwrite', 'skip'])('changes nothing (%s)', async (resolution) => {
+      const job = await move(resolution);
+      expect(job.status).toBe(resolution === 'skip' ? 'completed' : 'failed');
+      expect(await read(root, 'target.txt')).toBe('content');
+      expect(await isLink('alias/target.txt')).toBe(true);
+    });
+
+    it('leaves one renamed file with the content (rename)', async () => {
+      expect((await move('rename')).status).toBe('completed');
+      const renamed = (await names(path.join(root, path.dirname(to)))).filter((n) => /^target_\d+/.test(n));
+      expect(renamed).toHaveLength(1);
+      expect(await read(root, path.dirname(to), renamed[0])).toBe('content');
+      await expect(fs.lstat(path.join(root, from))).rejects.toThrow('ENOENT');
+    });
+  });
+
+  it('do not let one moved file replace another', async () => {
+    const job = await start({
+      source: 's3:bucket',
+      items: [file('link'), file('target.txt')],
+      deleteSource: true,
+    });
+
+    expect(job).toMatchObject({ status: 'failed', completedFiles: 1, failedFiles: 1 });
+    expect(job.error).toMatch(/was not transferred: it would replace another file of this transfer/);
+    const contents = [await read(root, 'target.txt'), ...s3.contents.values()];
+    expect(contents.sort()).toEqual(['for the link', 'for the target', 'new']);
+  });
+
+  it('do not lose the content when a link and its target are moved together', async () => {
+    await transfer({
+      source: 'local:local-0',
+      destination: 'local:local-1',
+      items: [file('target.txt'), file('link')],
+      deleteSource: true,
+    });
+    expect(await read(other, 'target.txt')).toBe('content');
+  });
+
+  it('are not followed by a cleanup', async () => {
+    const job = await start({ source: 's3:bucket', items: [file('link'), file('missing')] });
+    expect(await read(root, 'target.txt')).toBe('for the link');
+
+    const { json } = await request('POST', `/transfer/${job.jobId}/cleanup`);
+
+    expect(json).toMatchObject({ cleaned: 1, errors: 0 });
+    expect(await names()).toEqual(['target.txt']);
+    expect(await read(root, 'target.txt')).toBe('for the link');
+  });
+
+  it('are not followed by a cleanup if they came later', async () => {
+    const job = await start({ source: 's3:bucket', items: [file('new.txt'), file('missing')] });
+    await fs.unlink(path.join(root, 'new.txt'));
+    await link('target.txt', 'new.txt');
+
+    await request('POST', `/transfer/${job.jobId}/cleanup`);
+
+    expect(await read(root, 'target.txt')).toBe('content');
+  });
+
+  it('can be moved away without ending the cleanup of their target', async () => {
+    const job = await start({ source: 's3:bucket', items: [file('target.txt'), file('missing')] });
+    await transfer({
+      source: 'local:local-0',
+      destination: 'local:local-1',
+      items: [file('link')],
+      deleteSource: true,
+    });
+
+    expect((await request('POST', `/transfer/${job.jobId}/cleanup`)).json).toMatchObject({ cleaned: 1 });
+    expect(await names()).toEqual([]);
+    expect(await names(other)).toEqual(['link']);
+  });
+
+  it.each([
+    ['destination', { source: 's3:bucket', destination: 'local:local-0' }, false],
+    ['source', { source: 'local:local-0', destination: 's3:bucket/to' }, true],
+  ])('are looked at again if they change before the %s is locked', async (_label, places, deleteSource) => {
+    const folderKey = (await transferPaths.pathKey({ type: 'local', locationId: 'local-0', path: 'x' })).slice(0, -1);
+    const { lockPaths } = jest.requireActual('../../src/utils/transferPaths');
+    const locked: string[][] = [];
+    const spy = jest.spyOn(transferPaths, 'lockPaths').mockImplementation((keys) => {
+      if (locked.push(keys) === 1) {
+        // A real file takes the place of the link
+        unlinkSync(path.join(root, 'link'));
+        writeFileSync(path.join(root, 'link'), 'a real file');
+      }
+      return lockPaths(keys);
+    });
+
+    const job = await transfer({ ...places, items: [file('link')], deleteSource });
+    spy.mockRestore();
+
+    expect(job.status).toBe('completed');
+    expect(locked[0]).toContain(`${folderKey}target.txt`);
+    expect(locked[locked.length - 1]).toContain(`${folderKey}link`);
+    expect(await read(root, 'target.txt')).toBe('content');
+  });
+
+  it.each(['target.txt', 'missing'])('are not replaced by an upload (link to %s)', async (target) => {
+    await link(target, 'taken.txt');
+    expect((await pvc.upload('taken.txt', 'changed')).status).toBe(409);
+    expect(await names()).toEqual(['link', 'taken.txt', 'target.txt']);
+    expect(await isLink('taken.txt')).toBe(true);
+    expect(await read(root, 'target.txt')).toBe('content');
+  });
+});
+
+it('S3 names that are the same name on a PVC do not replace each other in a move', async () => {
+  s3.reset(['x/a/f', 'x/a//f']);
+  s3.contents.set('x/a/f', 'one').set('x/a//f', 'two');
+
+  const job = await transfer({
+    source: 's3:bucket',
+    destination: 'local:local-0',
+    items: [folder('x')],
+    deleteSource: true,
+  });
+
+  expect(job).toMatchObject({ completedFiles: 1, failedFiles: 1 });
+  expect([await read(root, 'x/a/f'), ...s3.contents.values()].sort()).toEqual(['one', 'two']);
+});
+
+it('says that a missing file was not found, without its place on the server', async () => {
+  for (const answer of [await pvc.view('missing'), await pvc.download('missing'), await pvc.remove('missing')]) {
+    expect(answer.status).toBe(404);
+    expect(answer.json.message).toBe('File not found');
+  }
+});
+
 describe('S3 names that contain ".."', () => {
   const FOLDERS = ['v1..2/', 'a../b/', '..a/', '.../', 'a/../b/', '../x/', 'a//b/', './a/'];
 
@@ -673,10 +853,13 @@ describe('a HuggingFace import', () => {
   };
   const huggingFace = http.createServer((req, res) => {
     const url = (req.url as string).split('?')[0];
-    if (url === '/api/models/o/m') {
+    if (url.startsWith('/o/m/resolve/main/')) {
+      // As the real server, which redirects to where the content is
+      res.writeHead(302, { Location: url.replace('/o/m/resolve/main/', '/cdn/') }).end();
+    } else if (url === '/api/models/o/m') {
       res.end(JSON.stringify({ siblings: Object.keys(MODEL).map((rfilename) => ({ rfilename })) }));
     } else {
-      const content = MODEL[decodeURIComponent(url).replace('/o/m/resolve/main/', '')];
+      const content = MODEL[decodeURIComponent(url).replace('/cdn/', '')];
       res.writeHead(content ? 200 : 404).end(content);
     }
   });
@@ -713,10 +896,28 @@ describe('a HuggingFace import', () => {
     expect(await names()).toEqual(['x%20y']);
   });
 
+  it('writes through a link of the PVC, which stays', async () => {
+    await write('target.txt', 'old');
+    await link('.', 'o');
+    await link('.', 'm');
+    await link('target.txt', 'a b.txt');
+    expect(await run({ destinationType: 'local', localLocationId: 'local-0' })).toBe('completed');
+    expect(await read(root, 'target.txt')).toBe('space');
+    expect((await fs.lstat(path.join(root, 'a b.txt'))).isSymbolicLink()).toBe(true);
+  });
+
+  it.each(['.', './'])('puts the files at the root of the bucket (prefix %s)', async (prefix) => {
+    expect(await run({ destinationType: 's3', bucketName: 'bucket', prefix })).toBe('completed');
+    expect([...s3.contents.keys()].sort()).toEqual(Object.keys(MODEL).sort());
+  });
+
   it.each(['v1..2/x%20y', 'a/../b', 'a//b/'])('gets every file under its own name in S3 (%s)', async (prefix) => {
+    const withPaths = jest.spyOn(transferPaths, 'withPaths').mockClear();
     expect(await run({ destinationType: 's3', bucketName: 'bucket', prefix })).toBe('completed');
 
     const base = prefix.replace(/\/$/, '');
+    const locked = withPaths.mock.calls.flatMap(([keys]) => keys);
+    expect(locked.sort()).toEqual(Object.keys(MODEL).map((name) => `s3:bucket/${base}/${name}`).sort());
     expect(Object.fromEntries(s3.contents)).toEqual(
       Object.fromEntries(Object.entries(MODEL).map(([name, content]) => [`${base}/${name}`, content])),
     );

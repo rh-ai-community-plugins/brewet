@@ -11,6 +11,15 @@ export class ApiError extends Error {
   }
 }
 
+/** Errors of the storage backend have a message. Those of the BFF do not. */
+function isFromStorageBackend(body: string): boolean {
+  try {
+    return typeof JSON.parse(body).message === 'string';
+  } catch {
+    return false;
+  }
+}
+
 function extractErrorMessage(body: string, fallback: string): string {
   try {
     const json = JSON.parse(body);
@@ -23,7 +32,7 @@ function extractErrorMessage(body: string, fallback: string): string {
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    if (response.status === 503) {
+    if (response.status === 503 && !isFromStorageBackend(body)) {
       throw new ApiError('Brewet is not running. Start Brewet to access storage.', response.status, response.statusText);
     }
     throw new ApiError(extractErrorMessage(body, response.statusText), response.status, response.statusText);
@@ -83,8 +92,7 @@ export const apiClient = {
       signal,
     });
     if (!response.ok) {
-      const body = await response.text().catch(() => '');
-      throw new ApiError(body || response.statusText, response.status, response.statusText);
+      await handleResponse(response);
     }
     return response;
   },
