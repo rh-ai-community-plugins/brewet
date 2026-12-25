@@ -423,6 +423,81 @@ describe('TransferModal', () => {
       });
     });
 
+    describe('cancelled move', () => {
+      const cancelledProgress = (files: TransferProgress['files']): TransferProgress => ({
+        jobId: 'job-move',
+        status: 'cancelled',
+        type: 'cross-storage',
+        totalFiles: files.length,
+        completedFiles: files.filter((f) => f.status === 'completed').length,
+        failedFiles: 0,
+        cancelledFiles: files.filter((f) => f.status === 'cancelled').length,
+        totalBytes: 100,
+        loadedBytes: 50,
+        files,
+      });
+      const file = (name: string, rest: Partial<TransferProgress['files'][0]>): TransferProgress['files'][0] => ({
+        sourcePath: name, destinationPath: name, size: 10, loaded: 10, status: 'completed', ...rest,
+      });
+
+      async function cancelWith(atCancel: TransferProgress, afterCleanup: Promise<TransferProgress>) {
+        mockService.checkConflicts.mockResolvedValue({ conflicts: [], nonConflicting: [] });
+        mockService.initiateTransfer.mockResolvedValue({
+          jobId: 'job-move', sseUrl: '/api/transfer/progress/job-move', fileCount: 3, totalSize: 100,
+        });
+        mockService.getTransferSseUrl.mockReturnValue('/progress/job-move');
+        mockService.cleanupTransfer.mockResolvedValue({ cleaned: 0, errors: 0, kept: 1, jobId: 'job-move' });
+        mockService.getTransferProgress.mockReturnValue(afterCleanup);
+        const mockES = setupEventSourceMock();
+
+        render(<TransferModal {...defaultProps} />);
+        await userEvent.click(screen.getByText('Select destination...'));
+        await userEvent.click(screen.getByText('dest-bucket'));
+        await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+        await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
+        await act(async () => {
+          mockES.addEventListener.mock.calls[0][1]({ data: JSON.stringify(atCancel) });
+        });
+      }
+
+      const cancelled = file('kept.txt', { status: 'cancelled' });
+
+      it('should say what was moved and what was not, with the outcome of the last file', async () => {
+        await cancelWith(
+          cancelledProgress([
+            file('a.txt', { sourceRemoval: 'done' }),
+            file('last.txt', { status: 'active', sourceRemoval: 'started' }),
+            cancelled,
+          ]),
+          Promise.resolve(
+            cancelledProgress([
+              file('a.txt', { sourceRemoval: 'done' }),
+              file('last.txt', { sourceRemoval: 'done' }),
+              cancelled,
+            ]),
+          ),
+        );
+
+        expect(await screen.findByText(/2 files moved\. They are now at the destination only/)).toBeInTheDocument();
+        expect(screen.getByText(/1 file not moved\. Nothing was removed from the source/)).toBeInTheDocument();
+        const names = screen.getAllByRole('listitem').map((item) => item.textContent);
+        expect(names).toEqual(['a.txt', 'last.txt', 'kept.txt']);
+        expect(screen.queryByText(/not confirmed/)).not.toBeInTheDocument();
+      });
+
+      it('should not claim that a file was moved or kept when that is not known', async () => {
+        await cancelWith(
+          cancelledProgress([file('last.txt', { status: 'active', sourceRemoval: 'started' }), cancelled]),
+          Promise.reject(new Error('offline')),
+        );
+
+        expect(await screen.findByText(/1 file copied to the destination, but removal from the source is not confirmed/))
+          .toBeInTheDocument();
+        expect(screen.getByText(/0 files moved/)).toBeInTheDocument();
+        expect(screen.getByText(/1 file not moved/)).toBeInTheDocument();
+      });
+    });
+
     it('should call cleanupTransfer when polling reports cancelled', async () => {
       mockService.checkConflicts.mockResolvedValue({
         conflicts: [],

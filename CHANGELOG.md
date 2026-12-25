@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling a move no longer deletes the files that were already moved. They stay at the destination, and the dialog now lists which files were moved and which were not ([#209](https://github.com/rh-ai-community-plugins/brewet/issues/209))
+- Moving or copying a file onto itself is now refused with an error. Before, such a move deleted the file
+
 ## [0.1.2] - 2026-08-03
 
 ### Changed

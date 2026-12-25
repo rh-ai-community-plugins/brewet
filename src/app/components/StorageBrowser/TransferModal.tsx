@@ -32,6 +32,7 @@ import { buildTransferPath } from '~/app/utils/transferUtils';
 import type {
   StorageLocation,
   FileInfo,
+  TransferFileJob,
   TransferProgress,
   TransferRequest,
   ConflictCheckResult,
@@ -51,6 +52,47 @@ interface TransferModalProps {
   onComplete: () => void;
 }
 
+const MAX_LISTED_FILES = 100;
+
+const FileNames: React.FC<{ files: TransferFileJob[] }> = ({ files }) =>
+  files.length > 0 ? (
+    <List className="transfer-modal__conflict-list">
+      {files.slice(0, MAX_LISTED_FILES).map((f, i) => (
+        <ListItem key={i}>{f.destinationPath}</ListItem>
+      ))}
+      {files.length > MAX_LISTED_FILES && <ListItem>and {files.length - MAX_LISTED_FILES} more</ListItem>}
+    </List>
+  ) : null;
+
+/** What a cancelled move did to the files. Moved files are never removed from the destination again. */
+const CancelledMoveSummary: React.FC<{ files: TransferFileJob[] }> = ({ files }) => {
+  const moved = files.filter((f) => f.sourceRemoval === 'done');
+  const unconfirmed = files.filter((f) => f.sourceRemoval && f.sourceRemoval !== 'done');
+  const notMoved = files.filter((f) => !f.sourceRemoval);
+  const count = (n: number) => `${n} file${n !== 1 ? 's' : ''}`;
+
+  return (
+    <>
+      <p>
+        {count(moved.length)} moved. {moved.length > 0 && 'They are now at the destination only:'}
+      </p>
+      <FileNames files={moved} />
+      {unconfirmed.length > 0 && (
+        <>
+          <p>
+            {count(unconfirmed.length)} copied to the destination, but removal from the source is not confirmed.
+            Check both locations:
+          </p>
+          <FileNames files={unconfirmed} />
+        </>
+      )}
+      <p>
+        {count(notMoved.length)} not moved. {notMoved.length > 0 && 'Nothing was removed from the source for:'}
+      </p>
+      <FileNames files={notMoved} />
+    </>
+  );
+};
 
 const TransferModal: React.FC<TransferModalProps> = ({
   namespace,
@@ -168,6 +210,21 @@ const TransferModal: React.FC<TransferModalProps> = ({
     [source, destLocation, destPath, items, deleteSource],
   );
 
+  const cleanUpCancelled = useCallback(
+    async (cancelledJobId: string) => {
+      await storageService.cleanupTransfer(namespace, cancelledJobId).catch(() => undefined);
+      if (!deleteSource || !mountedRef.current) return;
+      // The last file may still have been moving when the job was cancelled: ask how that ended
+      try {
+        const final = await storageService.getTransferProgress(namespace, cancelledJobId);
+        if (final && mountedRef.current) setProgress(final);
+      } catch {
+        // The summary then says what is not confirmed
+      }
+    },
+    [namespace, deleteSource],
+  );
+
   const startTransfer = useCallback(
     async (resolution: ConflictResolution) => {
       const request = buildRequest(resolution);
@@ -208,7 +265,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
                 onComplete();
               } else if (data.status === 'cancelled') {
-                storageService.cleanupTransfer(namespace, result.jobId).catch(() => undefined);
+                cleanUpCancelled(result.jobId);
                 transferEmitter.emit('transfer:cancelled', { jobId: result.jobId });
               }
             }
@@ -236,7 +293,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                     transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
                     onComplete();
                   } else if (status.status === 'cancelled') {
-                    storageService.cleanupTransfer(namespace, result.jobId).catch(() => undefined);
+                    cleanUpCancelled(result.jobId);
                     transferEmitter.emit('transfer:cancelled', { jobId: result.jobId });
                   }
                 } else {
@@ -260,7 +317,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
         if (mountedRef.current) setIsStartingTransfer(false);
       }
     },
-    [namespace, buildRequest, destLocation, onComplete],
+    [namespace, buildRequest, destLocation, onComplete, cleanUpCancelled],
   );
 
   const handleCheckConflicts = useCallback(async () => {
@@ -613,7 +670,13 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'cancelled' && (
               <Alert variant="warning" title="Transfer cancelled" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} of {progress.totalFiles} files were transferred before cancellation.
+                {deleteSource ? (
+                  <CancelledMoveSummary files={progress.files} />
+                ) : (
+                  <>
+                    {progress.completedFiles} of {progress.totalFiles} files were transferred before cancellation.
+                  </>
+                )}
               </Alert>
             )}
           </div>

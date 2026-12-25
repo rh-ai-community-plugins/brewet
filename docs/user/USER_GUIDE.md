@@ -263,6 +263,10 @@ A progress bar shows the number of files transferred and total bytes. The curren
 
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer completes, the Storage Browser file listing refreshes automatically.
 
+When you cancel a move, files that were already moved stay at the destination, because their source is gone. Files that were not moved stay at the source, and any copy already made of them is removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm that a source file was removed, it says so and the copy at the destination is kept: check both locations.
+
+When you cancel a copy, the files already copied are removed from the destination.
+
 ## Storage Management
 
 The Storage Management page provides an overview of all storage locations in the selected project.

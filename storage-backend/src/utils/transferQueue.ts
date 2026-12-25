@@ -14,6 +14,13 @@ export interface TransferFileJob {
   loaded: number;
   uploadLoaded?: number;
   error?: string;
+  /**
+   * Moves only. Set before the source delete is sent. From then on the destination may be the only
+   * copy, also when the outcome of the delete is an error or unknown.
+   */
+  sourceRemoval?: 'started' | 'done' | 'failed';
+  /** Cleanup has dealt with the destination: what is there later was not written by this job */
+  cleaned?: boolean;
 }
 
 export interface TransferProgress {
@@ -35,6 +42,8 @@ export interface TransferJobDestination {
   type: 's3' | 'local';
   locationId: string;
   basePath: string;
+  /** Destinations of the files whose source delete was started (see transferTarget) */
+  movedTo?: Set<string>;
 }
 
 export interface TransferJob {
@@ -72,8 +81,13 @@ export class TransferQueue extends EventEmitter {
 
   private evictExpiredJobs(): void {
     const now = Date.now();
+    const isExpired = (job: TransferJob) => !!job.completedAt && now - job.completedAt > JOB_TTL_MS;
+    const oldestKept = Math.min(...[...this.jobs.values()].filter((j) => !isExpired(j)).map((j) => j.createdAt));
+
     for (const [id, job] of this.jobs) {
-      if (job.completedAt && now - job.completedAt > JOB_TTL_MS) {
+      // The cleanup of a job that ran at the same time still has to know what was moved
+      const movedDuringKeptJob = !!job.destination?.movedTo?.size && job.completedAt! >= oldestKept;
+      if (isExpired(job) && !movedDuringKeptJob) {
         this.jobs.delete(id);
         this.lastEmitTime.delete(id);
       }
@@ -129,6 +143,8 @@ export class TransferQueue extends EventEmitter {
     job.completedAt = Date.now();
 
     for (const file of job.files) {
+      // A source delete that was already sent cannot be cancelled; processFiles records its outcome
+      if (file.sourceRemoval) continue;
       if (file.status === 'pending' || file.status === 'active') {
         file.status = 'cancelled';
         file.error = 'Cancelled by user';
@@ -142,6 +158,14 @@ export class TransferQueue extends EventEmitter {
 
   getJob(jobId: string): TransferJob | undefined {
     return this.jobs.get(jobId);
+  }
+
+  /** Whether any job may have left the only copy of a file at this destination */
+  isMovedTo(target: string): boolean {
+    for (const job of this.jobs.values()) {
+      if (job.destination?.movedTo?.has(target)) return true;
+    }
+    return false;
   }
 
   getProgress(jobId: string): TransferProgress | undefined {
@@ -173,7 +197,7 @@ export class TransferQueue extends EventEmitter {
             this.emitProgress(job.id);
           });
 
-          if (job.abortController.signal.aborted) {
+          if (job.abortController.signal.aborted && !file.sourceRemoval) {
             file.status = 'cancelled';
             file.error = 'Cancelled by user';
           } else {
@@ -181,7 +205,7 @@ export class TransferQueue extends EventEmitter {
             file.loaded = file.size;
           }
         } catch (err: unknown) {
-          if (job.abortController.signal.aborted) {
+          if (job.abortController.signal.aborted && !file.sourceRemoval) {
             file.status = 'cancelled';
             file.error = 'Cancelled by user';
           } else {

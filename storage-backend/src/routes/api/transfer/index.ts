@@ -27,6 +27,7 @@ import {
   TransferJobDestination,
   TransferProgress,
 } from '../../../utils/transferQueue';
+import { withDestinationLock } from '../../../utils/destinationLock';
 import { validateBucketName } from '../../../utils/validation';
 
 const LARGE_FOLDER_FILE_THRESHOLD = 1000;
@@ -521,6 +522,36 @@ async function transferLocalToLocal(
   }
 }
 
+/** The full destination of a file, the same for every job that writes there */
+async function transferTarget(dest: TransferJobDestination, file: TransferFileJob): Promise<string> {
+  if (dest.type === 's3') {
+    const key = dest.basePath ? path.posix.join(dest.basePath, file.destinationPath) : file.destinationPath;
+    return `s3:${dest.locationId}/${key}`;
+  }
+  return `local:${await resolveLocalPath(dest.locationId, path.join(dest.basePath, file.destinationPath))}`;
+}
+
+/** Whether a file would be transferred onto itself. Source and destination have the same storage type */
+async function isSameFile(
+  dest: TransferJobDestination,
+  file: TransferFileJob,
+  sourceLocationId: string,
+): Promise<boolean> {
+  const target = await transferTarget(dest, file);
+  if (dest.type === 's3') return target === `s3:${sourceLocationId}/${file.sourcePath}`;
+
+  // By inode, because one volume can be reached through two locations
+  const [source, existing] = await Promise.all(
+    [await resolveLocalPath(sourceLocationId, file.sourcePath), target.substring('local:'.length)].map((p) =>
+      fs.stat(p).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return undefined;
+        throw err;
+      }),
+    ),
+  );
+  return !!source && !!existing && source.dev === existing.dev && source.ino === existing.ino;
+}
+
 // Best-effort check — not atomic with the subsequent write (TOCTOU). See issue #30.
 async function checkDestinationExists(
   destType: string,
@@ -604,11 +635,25 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     const conflictResolution = body.conflictResolution || 'overwrite';
 
+    const movedTo = new Set<string>();
+    const destination: TransferJobDestination = {
+      type: destType as 's3' | 'local',
+      locationId: destLocationId,
+      basePath: destPath,
+      movedTo,
+    };
+
     const executor = async (
       file: TransferFileJob,
       signal: AbortSignal,
       onProgress: (loaded: number) => void,
     ): Promise<void> => {
+      const ontoItself =
+        sourceType === destType && (await isSameFile(destination, file, sourceLocationId));
+      if (ontoItself && conflictResolution !== 'rename') {
+        throw new Error('Source and destination are the same file');
+      }
+
       if (conflictResolution === 'skip') {
         const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
         if (exists) {
@@ -618,24 +663,44 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
       } else if (conflictResolution === 'rename') {
         const { exists } = await checkDestinationExists(destType, destLocationId, destPath, file.destinationPath);
-        if (exists) {
+        if (exists || ontoItself) {
           const ext = path.extname(file.destinationPath);
           const base = file.destinationPath.substring(0, file.destinationPath.length - ext.length);
           file.destinationPath = `${base}_${Date.now()}${ext}`;
         }
       }
 
-      if (sourceType === 's3' && destType === 's3') {
-        await transferS3ToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
-      } else if (sourceType === 's3' && destType === 'local') {
-        await transferS3ToLocal(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
-      } else if (sourceType === 'local' && destType === 's3') {
-        await transferLocalToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
-      } else {
-        await transferLocalToLocal(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
-      }
+      const target = await transferTarget(destination, file);
+      await withDestinationLock(target, async () => {
+        // The job may have been cancelled while this file was waiting
+        if (signal.aborted) throw new Error('Cancelled');
 
-      if (body.deleteSource) {
+        if (sourceType === 's3' && destType === 's3') {
+          await transferS3ToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
+        } else if (sourceType === 's3' && destType === 'local') {
+          await transferS3ToLocal(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
+        } else if (sourceType === 'local' && destType === 's3') {
+          await transferLocalToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
+        } else {
+          await transferLocalToLocal(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
+        }
+
+        if (body.deleteSource) {
+          await removeSource(file, signal, target);
+        }
+      });
+    };
+
+    const removeSource = async (file: TransferFileJob, signal: AbortSignal, target: string): Promise<void> => {
+      const absPath = sourceType === 'local' ? await resolveLocalPath(sourceLocationId, file.sourcePath) : '';
+
+      // Nothing may be awaited between this check and the delete: cleanup relies on a cancelled job
+      // never starting to remove another source
+      if (signal.aborted) throw new Error('Cancelled');
+      file.sourceRemoval = 'started';
+      movedTo.add(target);
+
+      try {
         if (sourceType === 's3') {
           const { s3Client } = getS3Config();
           await s3Client.send(new DeleteObjectCommand({
@@ -643,9 +708,13 @@ export default async (fastify: FastifyInstance): Promise<void> => {
             Key: file.sourcePath,
           }));
         } else {
-          const absPath = await resolveLocalPath(sourceLocationId, file.sourcePath);
           await fs.unlink(absPath);
         }
+        file.sourceRemoval = 'done';
+      } catch (err: unknown) {
+        file.sourceRemoval = 'failed';
+        const reason = err instanceof Error ? err.message : 'Unknown error';
+        throw new Error(`Copied, but removing the source could not be confirmed: ${reason}`);
       }
     };
 
@@ -654,12 +723,6 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       sourceType === 's3' && destType === 'local' ? 's3-download' as const :
       sourceType === 'local' && destType === 's3' ? 's3-upload' as const :
       'local-upload' as const;
-
-    const destination: TransferJobDestination = {
-      type: destType as 's3' | 'local',
-      locationId: destLocationId,
-      basePath: destPath,
-    };
 
     const jobId = transferQueue.queueJob(transferType, files, executor, destination);
 
@@ -780,43 +843,62 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       });
     }
 
-    const { type: destType, locationId: destLocationId, basePath: destPath } = job.destination;
-
-    const filesToClean = job.files.filter(
-      (f) => f.status === 'completed' || (f.loaded > 0 && (f.status === 'cancelled' || f.status === 'failed')),
-    );
+    const destination = job.destination;
 
     let deleted = 0;
     let errors = 0;
+    let kept = 0;
 
-    for (const file of filesToClean) {
-      if (destType === 's3') {
-        const destKey = destPath ? path.posix.join(destPath, file.destinationPath) : file.destinationPath;
-        try {
+    const wasWritten = (file: TransferFileJob) =>
+      file.status === 'completed' ||
+      (file.loaded > 0 && (file.status === 'cancelled' || file.status === 'failed'));
+
+    const cleanFile = async (file: TransferFileJob, target: string): Promise<void> => {
+      if (file.cleaned || !wasWritten(file)) return;
+
+      if (file.sourceRemoval || transferQueue.isMovedTo(target)) {
+        kept++;
+        return;
+      }
+
+      const location = target.substring(target.indexOf(':') + 1);
+      try {
+        if (destination.type === 's3') {
           const { s3Client } = getS3Config();
-          await s3Client.send(new DeleteObjectCommand({ Bucket: destLocationId, Key: destKey }));
-          deleted++;
+          const Key = location.substring(destination.locationId.length + 1);
+          await s3Client.send(new DeleteObjectCommand({ Bucket: destination.locationId, Key }));
+        } else {
+          await fs.unlink(location);
+        }
+        file.cleaned = true;
+        deleted++;
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          file.cleaned = true;
+          return;
+        }
+        fastify.log.warn({ err, target }, 'Failed to delete a destination file during cleanup');
+        errors++;
+      }
+    };
+
+    // The lock makes cleanup wait for a copy or a source delete that is still settling. The files
+    // are handled side by side, so that a slow one does not hold up the others.
+    const limit = transferQueue.getMetadataLimiter();
+    await Promise.all(
+      job.files.map(async (file) => {
+        try {
+          const target = await transferTarget(destination, file);
+          await withDestinationLock(target, () => limit(() => cleanFile(file, target)));
         } catch (err: unknown) {
-          fastify.log.warn({ err, key: destKey }, 'Failed to delete S3 object during cleanup');
+          if (!wasWritten(file)) return;
+          fastify.log.warn({ err, path: file.destinationPath }, 'Failed to clean up a destination file');
           errors++;
         }
-      } else {
-        const destRelative = destPath ? path.join(destPath, file.destinationPath) : file.destinationPath;
-        try {
-          const absPath = await resolveLocalPath(destLocationId, destRelative);
-          await fs.unlink(absPath);
-          deleted++;
-        } catch (err: unknown) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code !== 'ENOENT') {
-            fastify.log.warn({ err, path: destRelative }, 'Failed to delete local file during cleanup');
-            errors++;
-          }
-        }
-      }
-    }
+      }),
+    );
 
-    return { cleaned: deleted, errors, jobId };
+    return { cleaned: deleted, errors, kept, jobId };
   });
 
   // Check for conflicts before transfer

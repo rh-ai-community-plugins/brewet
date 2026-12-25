@@ -163,6 +163,8 @@ export interface TransferFileJob {
   loaded: number;
   uploadLoaded?: number;
   error?: string;
+  /** Moves only: the source delete was sent ('started'), confirmed ('done') or not confirmed ('failed') */
+  sourceRemoval?: 'started' | 'done' | 'failed';
 }
 
 export interface TransferProgress {
