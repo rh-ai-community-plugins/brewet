@@ -1,6 +1,7 @@
 import express from 'express';
 import { getK8sBaseUrl } from './utils/k8sClient';
 import { createStorageProxyRouter } from './routes/storageProxy';
+import { setRequestTimeouts } from './requestTimeouts';
 import { setupGracefulShutdown } from './shutdown';
 
 const app = express();
@@ -79,6 +80,7 @@ const server = app.listen(PORT, () => {
   }
 });
 
+setRequestTimeouts(server);
 setupGracefulShutdown(server);
 
 export default app;
