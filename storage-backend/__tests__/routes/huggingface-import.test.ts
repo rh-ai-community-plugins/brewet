@@ -505,6 +505,7 @@ describe('POST /api/objects/huggingface-import', () => {
     let httpsRequestSpy3: jest.SpyInstance | undefined;
     let queueJobSpy3: jest.SpyInstance | undefined;
     let validatePathSpy: jest.SpyInstance | undefined;
+    let entryPathSpy: jest.SpyInstance | undefined;
     let mkdirSpy: jest.SpyInstance | undefined;
     let unlinkSpy: jest.SpyInstance | undefined;
     let destDir: string | undefined;
@@ -515,6 +516,7 @@ describe('POST /api/objects/huggingface-import', () => {
       httpsRequestSpy3?.mockRestore();
       queueJobSpy3?.mockRestore();
       validatePathSpy?.mockRestore();
+      entryPathSpy?.mockRestore();
       mkdirSpy?.mockRestore();
       unlinkSpy?.mockRestore();
       httpsRequestSpy3 = undefined;
@@ -595,6 +597,9 @@ describe('POST /api/objects/huggingface-import', () => {
       const mockDestPath = path.join(destDir, 'model.bin');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       validatePathSpy = jest.spyOn(require('../../src/utils/localStorage'), 'validatePath')
+        .mockResolvedValue(mockDestPath);
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      entryPathSpy = jest.spyOn(require('../../src/utils/localStorage'), 'validateEntryPath')
         .mockResolvedValue(mockDestPath);
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       mkdirSpy = jest.spyOn(require('fs').promises, 'mkdir').mockResolvedValue(undefined as any);

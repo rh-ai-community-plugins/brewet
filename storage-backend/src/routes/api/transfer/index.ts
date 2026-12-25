@@ -18,7 +18,12 @@ import path from 'path';
 import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import { getS3Config } from '../../../utils/config';
-import { isUploadTempFile, validatePath as resolveLocalPath } from '../../../utils/localStorage';
+import {
+  isUploadTempFile,
+  validateEntryPath,
+  validatePath as resolveLocalPath,
+} from '../../../utils/localStorage';
+import { joinS3Key } from '../../../utils/s3Key';
 import { setupSSE, sendSSEEvent, setupKeepAlive } from '../../../utils/sse';
 import {
   createProgressTransform,
@@ -35,6 +40,7 @@ import {
 } from '../../../utils/transferQueue';
 import {
   destinationKey,
+  entryKey,
   lockPaths,
   noteMove,
   noteRemoved,
@@ -115,6 +121,7 @@ interface StorageFailure {
 function plainReason({ name, code, $metadata }: StorageFailure): string | undefined {
   const httpStatus = $metadata?.httpStatusCode;
   if (code === 'ENOENT' || httpStatus === 404) return 'the file was not found';
+  if (code === 'EISDIR') return 'it is a folder, or a link to one';
   if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
   return undefined;
 }
@@ -170,6 +177,8 @@ async function lookupS3Size(bucketName: string, key: string): Promise<SizeLookup
 async function lookupLocalSize(locationId: string, relativePath: string): Promise<SizeLookup> {
   try {
     const stats = await fs.stat(await resolveLocalPath(locationId, relativePath));
+    // The listing shows a link to a folder like a file
+    if (stats.isDirectory()) return failedLookup(relativePath, { code: 'EISDIR' });
     return { size: stats.size };
   } catch (err: unknown) {
     return failedLookup(relativePath, err);
@@ -258,6 +267,21 @@ async function listLocalDirectoryRecursive(
   return results;
 }
 
+/** Moving a folder removes the files in it. In a folder reached through a link, those are the originals. */
+async function findLinkedFolder(
+  locationId: string,
+  sourcePath: string,
+  items: TransferItem[],
+): Promise<string | undefined> {
+  for (const item of items) {
+    if (item.type !== 'directory') continue;
+    const entryPath = await validateEntryPath(locationId, path.posix.join(sourcePath, item.path));
+    const stats = await fs.lstat(entryPath).catch(() => undefined);
+    if (stats?.isSymbolicLink()) return item.path;
+  }
+  return undefined;
+}
+
 async function expandItemsToFiles(
   sourceType: string,
   sourceLocationId: string,
@@ -272,7 +296,8 @@ async function expandItemsToFiles(
   const files: TransferFileJob[] = [];
 
   for (const item of items) {
-    const itemPath = sourcePath ? path.posix.join(sourcePath, item.path) : item.path;
+    const joinSource = sourceType === 's3' ? joinS3Key : path.posix.join;
+    const itemPath = sourcePath ? joinSource(sourcePath, item.path) : item.path;
 
     if (item.type === 'directory') {
       if (sourceType === 's3') {
@@ -281,13 +306,13 @@ async function expandItemsToFiles(
         for (const f of s3Files) {
           const relPath = f.key.substring(prefix.length);
           if (!relPath) continue;
-          files.push(createFileJob(f.key, path.posix.join(item.path, relPath), f.lookup));
+          files.push(createFileJob(f.key, joinS3Key(item.path, relPath), f.lookup));
         }
         // For S3-source transfers, create .s3keep markers for empty S3 source prefixes
         if (destType === 's3' && s3Files.length === 0) {
           files.push({
             sourcePath: prefix,
-            destinationPath: path.posix.join(item.path, '.s3keep'),
+            destinationPath: joinS3Key(item.path, '.s3keep'),
             size: 0,
             status: 'pending',
             loaded: 0,
@@ -320,6 +345,15 @@ async function expandItemsToFiles(
           ? await lookupS3Size(sourceLocationId, itemPath)
           : await lookupLocalSize(sourceLocationId, itemPath);
       files.push(createFileJob(itemPath, item.path, lookup));
+    }
+  }
+
+  if (destType === 'local') {
+    // An S3 key may hold "..", which on a PVC would lead to another folder
+    for (const file of files) {
+      if (file.status === 'failed' || !file.destinationPath.split('/').includes('..')) continue;
+      file.status = 'failed';
+      file.error = `"${file.sourcePath}" was not transferred: a name with ".." cannot be used on a PVC`;
     }
   }
 
@@ -368,7 +402,7 @@ async function transferS3ToS3(
   destPath: string,
 ): Promise<void> {
   const { s3Client } = getS3Config();
-  const destKey = destPath ? path.posix.join(destPath, file.destinationPath) : file.destinationPath;
+  const destKey = joinS3Key(destPath, file.destinationPath);
 
   await retryNetworkOperation(async () => {
     if (signal.aborted) throw new Error('Cancelled');
@@ -516,9 +550,7 @@ async function transferLocalToS3(
   destPath: string,
 ): Promise<void> {
   const { s3Client } = getS3Config();
-  const destKey = destPath
-    ? path.posix.join(destPath, file.destinationPath)
-    : file.destinationPath;
+  const destKey = joinS3Key(destPath, file.destinationPath);
 
   if (file.isFolderMarker) {
     await s3Client.send(
@@ -587,7 +619,7 @@ async function transferLocalToLocal(
 }
 
 function destinationOf(dest: TransferJobDestination, file: TransferFileJob): StoragePath {
-  const join = dest.type === 's3' ? path.posix.join : path.join;
+  const join = dest.type === 's3' ? joinS3Key : path.join;
   return {
     type: dest.type,
     locationId: dest.locationId,
@@ -650,7 +682,8 @@ async function checkDestinationExists(
   destPath: string,
   filePath: string,
 ): Promise<{ exists: boolean; size: number }> {
-  const fullPath = destPath ? path.posix.join(destPath, filePath) : filePath;
+  const joinDestination = destType === 's3' ? joinS3Key : path.posix.join;
+  const fullPath = destPath ? joinDestination(destPath, filePath) : filePath;
 
   if (destType === 's3') {
     const { s3Client } = getS3Config();
@@ -709,6 +742,15 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     let files: TransferFileJob[];
     try {
+      if (body.deleteSource && sourceType === 'local') {
+        const linkedFolder = await findLinkedFolder(sourceLocationId, sourcePath, body.items);
+        if (linkedFolder !== undefined) {
+          return reply.code(400).send({
+            error: 'Bad Request',
+            message: `"${linkedFolder}" is a link to a folder: it can be copied, but not moved`,
+          });
+        }
+      }
       files = await expandItemsToFiles(sourceType, sourceLocationId, sourcePath, body.items, destType);
     } catch (err: unknown) {
       return reply.code(500).send({
@@ -732,6 +774,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       basePath: destPath,
     };
 
+    // Two names of one move can lead to the same file, for example a link and its target
+    const movedTo = new Set<string>();
+
     const executor: TransferExecutor = async (file, signal, onProgress) => {
       const source: StoragePath = {
         type: sourceType as 's3' | 'local',
@@ -741,10 +786,19 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       const originalDestination = file.destinationPath;
       let target = await destinationKey(destinationOf(destination, file));
       const sourceKey = await pathKey(source);
+      const removedKey = body.deleteSource ? await entryKey(source) : '';
 
       const releases = [lockPaths(body.deleteSource ? [sourceKey, target] : [target])];
       let holdMs = 0;
       try {
+        // Another transfer may have removed a link just before the paths were taken
+        if (
+          (await pathKey(destinationOf(destination, file))) !== target ||
+          (await pathKey(source)) !== sourceKey
+        ) {
+          throw new PathsBusy(Promise.resolve());
+        }
+
         const ontoItself =
           sourceKey === target ||
           (sourceType === 'local' &&
@@ -769,11 +823,18 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           }
         } else if (ontoItself) {
           throw new Error(`"${file.sourcePath}" was not transferred: source and destination are the same file`);
+        } else if (movedTo.has(target)) {
+          throw new Error(
+            `"${file.sourcePath}" was not transferred: it would replace another file of this transfer`,
+          );
         }
+
+        // Also under the name itself: if that is a link, a file may take its place later
+        const written = [target, await entryKey(destinationOf(destination, file))];
 
         // Not all transfers below notice that the job was cancelled before they start
         if (signal.aborted) throw new Error('Cancelled');
-        noteWrite(target, file);
+        written.forEach((key) => noteWrite(key, file));
 
         if (sourceType === 's3' && destType === 's3') {
           await transferS3ToS3(file, signal, onProgress, sourceLocationId, destLocationId, destPath);
@@ -786,8 +847,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
 
         if (body.deleteSource) {
-          await removeSource(file, signal, target);
-          noteRemoved(sourceKey);
+          movedTo.add(target);
+          await removeSource(file, signal, written);
+          noteRemoved(removedKey);
         }
       } catch (err: unknown) {
         if (err instanceof PathsBusy) file.destinationPath = originalDestination;
@@ -800,13 +862,14 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
     };
 
-    const removeSource = async (file: TransferFileJob, signal: AbortSignal, target: string): Promise<void> => {
-      const absPath = sourceType === 'local' ? await resolveLocalPath(sourceLocationId, file.sourcePath) : '';
+    const removeSource = async (file: TransferFileJob, signal: AbortSignal, written: string[]): Promise<void> => {
+      // The content was copied through a link; only the link itself is removed
+      const absPath = sourceType === 'local' ? await validateEntryPath(sourceLocationId, file.sourcePath) : '';
 
       // Nothing may be awaited between this check and the delete: a cancelled job must not start to
       // remove another source, since its cleanup may already have run
       if (signal.aborted) throw new Error('Cancelled');
-      noteMove(target, file);
+      written.forEach((key) => noteMove(key, file));
 
       try {
         await (sourceType === 's3' ? deleteS3Source(sourceLocationId, file.sourcePath) : fs.unlink(absPath));
@@ -975,7 +1038,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         const { s3Client } = getS3Config();
         await s3Client.send(new DeleteObjectCommand({ Bucket: target.locationId, Key: target.path }));
       } else {
-        await fs.unlink(await resolveLocalPath(target.locationId, target.path));
+        // If the name is a link by now, or was one before, what it points to is not ours to delete
+        await fs.unlink(await validateEntryPath(target.locationId, target.path));
       }
       file.cleanup = 'done';
       deleted++;

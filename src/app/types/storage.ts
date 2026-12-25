@@ -37,6 +37,8 @@ export interface LocalStorageLocation {
 export interface FileInfo {
   name: string;
   isDirectory: boolean;
+  /** A symbolic link on a PVC, to a file or a folder */
+  isLink?: boolean;
   size?: number;
   lastModified?: string;
   etag?: string;

@@ -550,6 +550,22 @@ describe('transformLocalResponse', () => {
     });
   });
 
+  it('should say which entries are links', () => {
+    const { files } = transformLocalResponse({
+      files: [
+        { name: 'link', path: 'link', type: 'symlink' },
+        { name: 'file', path: 'file', type: 'file' },
+        { name: 'folder', path: 'folder', type: 'directory' },
+      ],
+    });
+
+    expect(files.map((f) => [f.name, !!f.isLink, f.isDirectory])).toEqual([
+      ['link', true, false],
+      ['file', false, false],
+      ['folder', false, true],
+    ]);
+  });
+
   it('should map type=file to isDirectory: false', () => {
     const raw: RawLocalListResponse = {
       files: [

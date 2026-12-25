@@ -200,7 +200,7 @@ The preview modal includes a **Download** button in the footer.
 
 Click the trash icon on a file or folder row. A confirmation modal requires you to type the exact name of the item before the delete button becomes active. For folders, a warning notes that all contents will be permanently deleted.
 
-Deleting a file removes only that file. If some files of a folder cannot be deleted, for example because access is denied, an error shows how many were deleted and why the rest were not.
+Deleting a file removes only that file. On a PVC, an item can be a symbolic link to another file or folder, as in the cache folders of HuggingFace. The confirmation modal then says so, and only the link is deleted, not what it points to. If some files of a folder cannot be deleted, for example because access is denied, an error shows how many were deleted and why the rest were not.
 
 ### Multi-select and bulk actions
 
@@ -256,6 +256,12 @@ Select one or more files in the Storage Browser, then click **Transfer to...**. 
 A summary of the source files is shown at the top. Select a destination location from the dropdown (all locations except the source are listed). Browse into a specific destination folder using the folder list and breadcrumbs.
 
 Toggle **Remove source files after transfer (move)** to control whether the source files are deleted after a successful transfer. This is checked by default (move semantics). Uncheck it to copy instead.
+
+Symbolic links on a PVC are transferred as follows:
+
+- A selected link to a file is copied as a normal file with the content it points to. A move then removes only the link.
+- A selected link to a folder is reported as failed. Open the folder it points to and select its content instead.
+- Links inside a selected folder are left out, and stay where they are.
 
 ![transfer-select.png](img/transfer-select.png)
 

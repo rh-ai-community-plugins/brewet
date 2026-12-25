@@ -124,7 +124,7 @@ bff/
 The BFF's primary role is proxying data-plane requests from the frontend to per-project storage backends:
 
 1. Validates the namespace against K8s naming rules
-2. Checks the path for traversal attacks (decodes URL-encoded segments, rejects `..`)
+2. Checks the path for traversal attacks (decodes URL-encoded segments, rejects `..`; the query string is not checked, since a search text or a continuation token may contain it)
 3. Resolves the storage backend URL via K8s service discovery (with in-flight deduplication and TTL cache)
 4. Proxies the request with `http-proxy`, rewriting the path to `/api/{remainingPath}`
 5. Supports streaming responses (SSE for transfers/imports, binary for downloads), multipart uploads

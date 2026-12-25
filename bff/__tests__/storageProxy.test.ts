@@ -278,6 +278,29 @@ describe('Storage Proxy', () => {
       expect(mockedResolve).not.toHaveBeenCalled();
     });
 
+    it.each([
+      '/api/my-project/objects/%2e./x',
+      '/api/my-project/objects/..%2Fx?q=a',
+      '/api/my-project/..?continuationToken=a',
+      '/api/my-project/objects/a#/../x',
+      '/api/my-project/objects/..;/x',
+    ])('rejects dot-dot anywhere in the path (%s)', async (path) => {
+      const res = await request(bffPort, path);
+      expect(res.statusCode).toBe(400);
+      expect(mockedResolve).not.toHaveBeenCalled();
+    });
+
+    it('passes on a search and a continuation token that contain dot-dot', async () => {
+      const query = new URLSearchParams({ q: 'v1..2', continuationToken: 'a/../b c/報告%20&?..' });
+      const res = await request(bffPort, `/api/my-project/objects/my-bucket/Zm9v?${query}`);
+      expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body)).toEqual({
+        bucket: 'my-bucket',
+        prefix: 'Zm9v',
+        query: { q: 'v1..2', continuationToken: 'a/../b c/報告%20&?..' },
+      });
+    });
+
     it('rejects malformed percent-encoding', async () => {
       const res = await request(bffPort, '/api/my-project/%GG/data');
       expect(res.statusCode).toBe(400);

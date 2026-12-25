@@ -36,11 +36,15 @@ export function validateQuery(q: string | undefined): string | null {
   return null;
 }
 
+/**
+ * A token is opaque and only passed back to S3. Some servers use the last key of the page as it
+ * is, so it can hold any character that a key can.
+ */
 export function validateContinuationToken(token: string | undefined): string | null {
   if (token === undefined) return null;
   if (typeof token !== 'string') return 'Continuation token must be a string.';
-  if (token.length === 0 || token.length > 512) return 'Continuation token length is invalid.';
-  if (!/^[A-Za-z0-9+/=\-_.]+$/.test(token)) return 'Continuation token format is invalid.';
+  // A key has at most 1024 bytes; an encoded or encrypted form of it is longer
+  if (token.length === 0 || Buffer.byteLength(token) > 4096) return 'Continuation token length is invalid.';
   return null;
 }
 
@@ -59,7 +63,8 @@ export function validateAndDecodePrefix(prefix: string | undefined): {
   }
 
   if (decoded.length > 1024) return { decoded: '', error: 'Decoded prefix is too long.' };
-  if (decoded.includes('..') || decoded.includes('\0')) {
+  // `..` is allowed: a prefix is the start of a key, not a path, and S3 does not resolve it
+  if (decoded.includes('\0')) {
     return { decoded: '', error: 'Prefix contains invalid characters.' };
   }
 

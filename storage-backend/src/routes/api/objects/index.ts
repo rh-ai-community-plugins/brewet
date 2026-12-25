@@ -32,6 +32,7 @@ import {
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
 import { attachmentDisposition } from '../../../utils/sanitize';
+import { joinS3Key } from '../../../utils/s3Key';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
   createProgressTransform,
@@ -42,7 +43,7 @@ import {
   uploadWithCleanup,
 } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
-import { destinationKey, noteWrite, withPaths } from '../../../utils/transferPaths';
+import { destinationKey, entryKey, noteWrite, StoragePath, withPaths } from '../../../utils/transferPaths';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
@@ -871,7 +872,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       const files: TransferFileJob[] = modelFiles.map((f) => ({
         sourcePath: f.rfilename,
-        destinationPath: path.posix.join(prefix, f.rfilename),
+        destinationPath:
+          body.destinationType === 's3'
+            ? joinS3Key(/^\.\/?$/.test(prefix) ? '' : prefix, f.rfilename) // "." is the root of the bucket
+            : path.posix.join(prefix, f.rfilename),
         size: 0,
         status: 'pending' as const,
         loaded: 0,
@@ -884,7 +888,8 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       ): Promise<void> => {
         if (signal.aborted) throw new Error('Cancelled');
 
-        const url = `https://huggingface.co/${body.modelId}/resolve/main/${file.sourcePath}`;
+        const urlPath = file.sourcePath.split('/').map(encodeURIComponent).join('/');
+        const url = `https://huggingface.co/${body.modelId}/resolve/main/${urlPath}`;
         const { stream, contentLength } = await downloadFile(url);
         file.size = contentLength;
 
@@ -939,14 +944,20 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       // Not while a transfer is moving a file away from, or to, the same path
       const lockedExecutor: typeof executor = async (file, signal, onProgress) => {
-        const key = await destinationKey({
+        const place: StoragePath = {
           type: destination.type,
           locationId: destination.locationId,
-          path: path.posix.join(destination.basePath, file.destinationPath),
-        });
+          path:
+            destination.type === 's3'
+              ? file.destinationPath
+              : path.posix.join(destination.basePath, file.destinationPath),
+        };
+        const key = await destinationKey(place);
+        // Also under the name itself: if that is a link, a file may take its place later
+        const written = [key, await entryKey(place)];
         await withPaths([key], async () => {
           if (signal.aborted) throw new Error('Cancelled');
-          noteWrite(key, file);
+          written.forEach((name) => noteWrite(name, file));
           await executor(file, signal, onProgress);
         });
       };
