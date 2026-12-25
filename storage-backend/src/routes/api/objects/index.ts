@@ -31,13 +31,14 @@ import {
   validateAndDecodePrefix,
 } from '../../../utils/validation';
 import { validateFileType } from '../../../utils/fileValidation';
-import { sanitizeFilename } from '../../../utils/sanitize';
+import { attachmentDisposition } from '../../../utils/sanitize';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
   createProgressTransform,
   discardBody,
   multipartSettings,
   receiveFile,
+  sendStream,
   uploadWithCleanup,
 } from '../../../utils/streamHelpers';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
@@ -419,9 +420,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
     try {
       const item = await s3Client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
-      const s3Stream = item.Body as Readable;
-      reply.raw.on('close', () => { s3Stream.destroy(); });
-      return reply.send(s3Stream);
+      return sendStream(reply, item.Body as Readable);
     } catch (err) {
       return handleS3Error(err, reply);
     }
@@ -440,21 +439,16 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       }
 
       const key = base64Decode(encodedKey);
-      const fileName = sanitizeFilename(key.split('/').pop() || 'download');
+      const fileName = key.split('/').pop() || 'download';
 
       try {
         const item = await s3Client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }));
-        const s3Stream = item.Body as Readable;
 
-        reply.header('Content-Disposition', `attachment; filename="${fileName}"`);
+        reply.header('Content-Disposition', attachmentDisposition(fileName));
         reply.header('Access-Control-Expose-Headers', 'Content-Disposition');
         reply.header('Content-Type', 'application/octet-stream');
 
-        reply.raw.on('close', () => {
-          s3Stream.destroy();
-        });
-
-        return reply.send(s3Stream);
+        return sendStream(reply, item.Body as Readable);
       } catch (err) {
         return handleS3Error(err, reply);
       }

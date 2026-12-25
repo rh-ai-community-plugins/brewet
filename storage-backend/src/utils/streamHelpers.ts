@@ -1,7 +1,7 @@
 import { finished, Readable, Transform, TransformCallback } from 'stream';
 import { Upload } from '@aws-sdk/lib-storage';
 import type { MultipartFile } from '@fastify/multipart';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 
 const DEFAULT_PROGRESS_THRESHOLD = 1024 * 1024; // 1 MB
 
@@ -28,6 +28,18 @@ export function createProgressTransform(
       callback();
     },
   });
+}
+
+/**
+ * Sends a stream as the answer, and closes it when the answer is over: sent, given up by the
+ * client (even before this call), or without a body (HEAD). If the stream fails part-way, Fastify
+ * cuts the connection, so that the client does not take what it got for the whole.
+ *
+ * The result must be returned from an async handler: otherwise Fastify ends the answer first.
+ */
+export function sendStream(reply: FastifyReply, stream: Readable): FastifyReply {
+  finished(reply.raw, () => stream.destroy());
+  return reply.send(stream);
 }
 
 /**
