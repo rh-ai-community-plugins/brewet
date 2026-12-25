@@ -1,25 +1,71 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { memo, useCallback, useMemo, useState } from 'react';
 import {
+  Button,
   Modal,
   ModalHeader,
   ModalBody,
   ModalFooter,
-  Button,
   MultipleFileUpload,
   MultipleFileUploadMain,
   MultipleFileUploadStatus,
   MultipleFileUploadStatusItem,
 } from '@patternfly/react-core';
 import { UploadIcon } from '@patternfly/react-icons';
-import { storageService } from '~/app/services/storageService';
+import { isActive, useUploadQueue } from './useUploadQueue';
+import type { NewUpload, UploadItem, UploadStatus } from './useUploadQueue';
 import type { StorageLocation } from '~/app/types/storage';
 
-interface UploadState {
-  file: File;
-  relativePath: string;
-  status: 'pending' | 'uploading' | 'done' | 'error' | 'cancelled';
-  error?: string;
+/** Drawing thousands of rows takes seconds and would slow the uploads down. */
+const ROWS_STEP = 100;
+
+/** Order of the rows when not all are drawn. */
+const ROW_ORDER: UploadStatus[][] = [
+  ['uploading', 'cancelling'],
+  ['error', 'unknown'],
+  ['cancelled'],
+  ['pending'],
+  ['done'],
+];
+
+function selectRows(items: UploadItem[], limit: number): UploadItem[] {
+  if (items.length <= limit) return items;
+  const rows: UploadItem[] = [];
+  for (const statuses of ROW_ORDER) {
+    for (const item of items) {
+      if (rows.length === limit) return rows;
+      if (statuses.includes(item.status)) rows.push(item);
+    }
+  }
+  return rows;
 }
+
+const PROGRESS_VARIANTS: Partial<Record<UploadStatus, 'success' | 'danger' | 'warning'>> = {
+  done: 'success',
+  error: 'danger',
+  cancelled: 'warning',
+  unknown: 'warning',
+};
+
+const ignoreFile = () => undefined;
+// By default, each row announces its progress. With many files this never ends: see the summary.
+const announceNothing = () => '';
+
+const UploadRow = memo(({ item, onRemove }: { item: UploadItem; onRemove: (id: number) => void }) => (
+  <MultipleFileUploadStatusItem
+    file={item.file}
+    fileName={item.relativePath}
+    onClearClick={() => onRemove(item.id)}
+    buttonAriaLabel={
+      item.status === 'uploading' ? `Cancel ${item.relativePath}` : `Remove ${item.relativePath} from list`
+    }
+    customFileHandler={ignoreFile}
+    progressValue={item.status === 'done' || item.status === 'error' ? 100 : 0}
+    progressVariant={PROGRESS_VARIANTS[item.status]}
+    progressHelperText={item.message}
+    progressAriaLiveMessage={announceNothing}
+  />
+));
+UploadRow.displayName = 'UploadRow';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -38,18 +84,12 @@ const UploadModal: React.FC<UploadModalProps> = ({
   onClose,
   onComplete,
 }) => {
-  const [uploads, setUploads] = useState<UploadState[]>([]);
-  const [uploadStatusIcon, setUploadStatusIcon] = useState<'inProgress' | 'success' | 'danger'>('inProgress');
-  const [isWaiting, setIsWaiting] = useState(false);
-  const uploadAbortRef = useRef<AbortController | null>(null);
+  const { items, isWaiting, add, cancelAll, remove } = useUploadQueue(onComplete);
+  const [rowLimit, setRowLimit] = useState(ROWS_STEP);
 
   const handleFileDrop = useCallback(
-    async (_event: unknown, droppedFiles: File[]) => {
-      uploadAbortRef.current?.abort();
-      const controller = new AbortController();
-      uploadAbortRef.current = controller;
-
-      const newItems: UploadState[] = droppedFiles.map((file) => {
+    (_event: unknown, droppedFiles: File[]) => {
+      const uploads: NewUpload[] = droppedFiles.map((file) => {
         const webkitPath = (file as { webkitRelativePath?: string }).webkitRelativePath;
         const directPath = (file as { path?: string }).path;
         let pathValue = webkitPath && webkitPath.trim() !== '' ? webkitPath
@@ -58,109 +98,53 @@ const UploadModal: React.FC<UploadModalProps> = ({
         if (pathValue.startsWith('./')) pathValue = pathValue.substring(2);
         if (pathValue.startsWith('/')) pathValue = pathValue.substring(1);
         if (!pathValue) pathValue = file.name;
-        return { file, relativePath: pathValue, status: 'pending' as const };
+        const target = { namespace, location, path: `${currentPath}${pathValue}` };
+        return { file, relativePath: pathValue, target };
       });
-
-      setUploads((prev) => {
-        const existingPaths = new Set(prev.map((u) => u.relativePath));
-        const fresh = newItems.filter((item) => !existingPaths.has(item.relativePath));
-        return [...prev, ...fresh];
-      });
-
-      for (const item of newItems) {
-        if (controller.signal.aborted) {
-          setUploads((prev) =>
-            prev.map((u) =>
-              u.relativePath === item.relativePath && u.status === 'pending'
-                ? { ...u, status: 'cancelled' }
-                : u,
-            ),
-          );
-          continue;
-        }
-
-        setUploads((prev) =>
-          prev.map((u) => u.relativePath === item.relativePath ? { ...u, status: 'uploading' } : u),
-        );
-        try {
-          const filePath = currentPath
-            ? `${currentPath}${item.relativePath}`
-            : item.relativePath;
-          await storageService.uploadFile(
-            namespace,
-            location,
-            filePath,
-            item.file,
-            controller.signal,
-            setIsWaiting,
-          );
-          setUploads((prev) =>
-            prev.map((u) =>
-              u.relativePath === item.relativePath ? { ...u, status: 'done' } : u,
-            ),
-          );
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            setUploads((prev) =>
-              prev.map((u) =>
-                u.relativePath === item.relativePath
-                  ? { ...u, status: 'cancelled' }
-                  : u.status === 'pending'
-                    ? { ...u, status: 'cancelled' }
-                    : u,
-              ),
-            );
-            break;
-          }
-          setUploads((prev) =>
-            prev.map((u) =>
-              u.relativePath === item.relativePath
-                ? { ...u, status: 'error', error: err instanceof Error ? err.message : 'Upload failed' }
-                : u,
-            ),
-          );
-        }
-      }
-
-      if (uploadAbortRef.current === controller) {
-        uploadAbortRef.current = null;
-      }
-
-      onComplete();
+      add(uploads);
     },
-    [namespace, location, currentPath, onComplete],
+    [namespace, location, currentPath, add],
   );
 
-  const handleCancelUploads = useCallback(() => {
-    uploadAbortRef.current?.abort();
-  }, []);
+  const counts = useMemo(() => {
+    const result: Record<UploadStatus, number> = {
+      pending: 0, uploading: 0, cancelling: 0, done: 0, error: 0, cancelled: 0, unknown: 0,
+    };
+    for (const { status } of items) result[status]++;
+    return result;
+  }, [items]);
+  const isUploading = items.some(isActive);
+  const wasCancelled = counts.cancelled + counts.unknown > 0;
 
-  useEffect(() => {
-    return () => { uploadAbortRef.current?.abort(); };
-  }, []);
+  let summary = `${counts.done} of ${items.length} files uploaded`;
+  if (isWaiting) summary += '. The server is busy: waiting to continue.';
+  else if (wasCancelled) summary += ' (cancelled)';
 
-  const handleRemoveUpload = useCallback((pathsToRemove: string[]) => {
-    const removeSet = new Set(pathsToRemove);
-    setUploads((prev) => prev.filter((u) => !removeSet.has(u.relativePath)));
-  }, []);
+  // Changes only when an upload starts, waits or ends, not with every file
+  let announcement = '';
+  if (isWaiting) announcement = 'The server is busy: waiting to continue the upload.';
+  else if (counts.cancelling > 0) announcement = 'Cancelling the upload.';
+  else if (isUploading) announcement = 'Uploading files.';
+  else if (items.length > 0) {
+    const notUploaded = [
+      [counts.error, 'failed'],
+      [counts.cancelled, 'cancelled'],
+      [counts.unknown, 'cancelled but maybe stored'],
+    ].filter(([count]) => count);
+    announcement = [
+      `Upload ended. ${counts.done} of ${items.length} files uploaded`,
+      ...notUploaded.map(([count, label]) => `${count} ${label}`),
+    ].join(', ');
+  }
 
-  useEffect(() => {
-    if (uploads.length === 0) {
-      setUploadStatusIcon('inProgress');
-    } else if (uploads.every((u) => u.status === 'done' || u.status === 'error' || u.status === 'cancelled')) {
-      setUploadStatusIcon(uploads.every((u) => u.status === 'done') ? 'success' : 'danger');
-    } else {
-      setUploadStatusIcon('inProgress');
-    }
-  }, [uploads]);
+  const rows = useMemo(() => selectRows(items, rowLimit), [items, rowLimit]);
+  const hiddenCount = items.length - rows.length;
 
   const handleModalClose = useCallback(() => {
-    if (uploads.some((u) => u.status === 'uploading' || u.status === 'pending')) return;
-    uploadAbortRef.current?.abort();
-    setUploads([]);
+    if (isUploading) return;
     onClose();
     onComplete();
-  }, [uploads, onClose, onComplete]);
+  }, [isUploading, onClose, onComplete]);
 
   return (
     <Modal
@@ -171,6 +155,9 @@ const UploadModal: React.FC<UploadModalProps> = ({
     >
       <ModalHeader title="Upload files" />
       <ModalBody>
+        <div role="status" className="pf-v6-screen-reader">
+          {announcement}
+        </div>
         <MultipleFileUpload
           onFileDrop={handleFileDrop}
           isHorizontal={false}
@@ -180,50 +167,36 @@ const UploadModal: React.FC<UploadModalProps> = ({
             titleIcon={<UploadIcon />}
             titleText="Drag and drop files or folders here, or click to browse."
           />
-          {uploads.length > 0 && (
+          {items.length > 0 && (
             <MultipleFileUploadStatus
-              statusToggleText={
-                isWaiting
-                  ? `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded. The server is busy: waiting to continue.`
-                  : uploads.some((u) => u.status === 'cancelled')
-                  ? `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded (cancelled)`
-                  : `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded`
+              statusToggleText={summary}
+              statusToggleIcon={
+                isUploading ? 'inProgress' : counts.done === items.length ? 'success' : 'danger'
               }
-              statusToggleIcon={uploadStatusIcon}
               aria-label="Upload status"
             >
-              {uploads.map((upload) => (
-                <MultipleFileUploadStatusItem
-                  key={upload.relativePath}
-                  file={upload.file}
-                  fileName={upload.relativePath}
-                  onClearClick={() => handleRemoveUpload([upload.relativePath])}
-                  customFileHandler={() => {}}
-                  progressValue={
-                    upload.status === 'done' ? 100
-                      : upload.status === 'error' ? 100
-                      : upload.status === 'cancelled' ? 100
-                      : upload.status === 'uploading' ? undefined
-                      : 0
-                  }
-                  progressVariant={
-                    upload.status === 'done' ? 'success'
-                      : upload.status === 'error' ? 'danger'
-                      : upload.status === 'cancelled' ? 'warning'
-                      : undefined
-                  }
-                  progressHelperText={upload.status === 'error' ? upload.error : undefined}
-                />
+              {rows.map((item) => (
+                <UploadRow key={item.id} item={item} onRemove={remove} />
               ))}
+              {hiddenCount > 0 && (
+                <li>
+                  and {hiddenCount.toLocaleString('en-US')} more.
+                  {counts.error > 0 && ` Failed: ${counts.error.toLocaleString('en-US')}, listed first.`}{' '}
+                  <Button variant="link" isInline onClick={() => setRowLimit((limit) => limit + ROWS_STEP)}>
+                    Show more
+                  </Button>
+                </li>
+              )}
             </MultipleFileUploadStatus>
           )}
         </MultipleFileUpload>
       </ModalBody>
       <ModalFooter>
-        {uploads.some((u) => u.status === 'uploading' || u.status === 'pending') && (
+        {isUploading && (
           <Button
             variant="danger"
-            onClick={handleCancelUploads}
+            onClick={cancelAll}
+            isDisabled={counts.cancelling > 0 && counts.pending === 0}
           >
             Cancel Upload
           </Button>
@@ -231,7 +204,7 @@ const UploadModal: React.FC<UploadModalProps> = ({
         <Button
           variant="primary"
           onClick={handleModalClose}
-          isDisabled={uploads.some((u) => u.status === 'uploading' || u.status === 'pending')}
+          isDisabled={isUploading}
         >
           Close
         </Button>

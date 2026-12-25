@@ -150,7 +150,11 @@ Each file shows its upload status:
 - **Uploading** — Transfer in progress
 - **Done** — Upload completed successfully
 - **Error** — Upload failed; the reason is shown below the file, and the other files are still uploaded
-- **Cancelled** — Upload was cancelled by the user
+- **Cancelled** — Upload was cancelled by the user. The text below the file says whether it was stored (see below)
+
+Files are uploaded one after the other. Files that you add during an upload are put at the end of the list. If the list already contains a file with the same name and folder that is not uploaded yet, the second one is not uploaded, and the window says so.
+
+With more than 100 files, the window shows 100 of them, with the failed ones first. Click **Show more** below the list to see more.
 
 If the server is busy, the window says that it is waiting, and the upload continues by itself.
 
@@ -158,7 +162,7 @@ A file is stored completely or not at all. The storage backend refuses files ove
 
 While a file is being uploaded to a PVC, it is kept in the destination folder under a hidden name (`.brewet-upload-<id>.tmp`). If the storage backend is stopped at that moment, this file stays there. It appears in the file listing after an hour and can be deleted.
 
-Click **Cancel Upload** to abort all remaining uploads. The modal cannot be closed while uploads are active. When you close the modal after uploads finish, the file listing refreshes automatically.
+Click **Cancel Upload** to abort all remaining uploads. The file in progress may already have been received completely; the window then says "Stored before the upload was cancelled". It says "it may have been stored" if the storage does not answer in time, or if the project's storage backend is older than the plugin: check the file listing then. To cancel a single file, click the **X** next to it. The modal cannot be closed while uploads are active. When you close the modal after uploads finish, the file listing refreshes automatically. It also refreshes when all uploads have ended or were cancelled.
 
 ![upload.png](img/upload.png)
 

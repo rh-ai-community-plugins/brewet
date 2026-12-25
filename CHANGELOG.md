@@ -53,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a PVC file cannot be read to the end, or becomes shorter while it is sent, the storage backend now breaks the connection instead of leaving the download incomplete without a sign. A file that grows meanwhile is sent as it was at the start ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
 - Opening, downloading or listing something on a PVC that does not exist, cannot be read, is of the wrong kind or is too large now gives a plain message with the reason and the matching status code ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
 - SVG files can now be previewed ([#215](https://github.com/rh-ai-community-plugins/brewet/issues/215))
+- After cancelling an upload, the upload window now says whether the file in progress was stored. Before, it always said "cancelled", although a file whose data had been sent completely was still stored, and in S3 replaced an older one. The storage backend now also stops an upload that is cancelled while it is being received. **Update the storage backend of each project** for this: until then, the window says that the file may have been stored ([#218](https://github.com/rh-ai-community-plugins/brewet/issues/218))
+- Uploading many files is no longer slower the more files there are. In a test with 5,000 small files, 50 to 60 files a second were uploaded instead of 1 to 2. With more than 100 files, the window shows 100 of them, failed ones first, and more on request ([#234](https://github.com/rh-ai-community-plugins/brewet/issues/234))
+- Adding files during an upload no longer cancels the ones that wait. The new files are put at the end of the queue. Of two files with the same name and folder, only the first is uploaded, and the window says so. A file removed from the list is no longer uploaded ([#234](https://github.com/rh-ai-community-plugins/brewet/issues/234))
+- Screen readers now announce the start and the end of an upload, not the progress of each file
 
 ## [0.1.2] - 2026-08-03
 
