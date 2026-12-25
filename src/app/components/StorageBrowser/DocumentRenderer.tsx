@@ -100,10 +100,12 @@ const DocumentRenderer: React.FC<DocumentRendererProps> = ({
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout>>();
 
   const fileType = getFileType(file.name);
+  // Browsers recognize the other image formats from their content, but SVG only from its type
+  const isSvg = getFileExtension(file.name) === 'svg';
   const filePath = currentPath ? `${currentPath}${file.name}` : file.name;
 
   useEffect(() => {
-    if (fileType === 'image' || fileType === 'unsupported') {
+    if ((fileType === 'image' && !isSvg) || fileType === 'unsupported') {
       setLoading(false);
       return;
     }
@@ -127,7 +129,7 @@ const DocumentRenderer: React.FC<DocumentRendererProps> = ({
       });
 
     return () => controller.abort();
-  }, [namespace, location.id, location.type, filePath, fileType]);
+  }, [namespace, location.id, location.type, filePath, fileType, isSvg]);
 
   useEffect(() => {
     return () => { if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current); };
@@ -145,6 +147,11 @@ const DocumentRenderer: React.FC<DocumentRendererProps> = ({
 
   const imageUrl = fileType === 'image'
     ? (() => {
+        if (isSvg) {
+          // An <img> runs no scripts of the file. Not a blob URL: it belongs to the origin of the
+          // dashboard, so scripts would run there if the image were opened in a tab of its own.
+          return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content ?? '')}`;
+        }
         const encodedPath = base64Encode(filePath);
         const route = location.type === 's3'
           ? `/objects/download/${encodeURIComponent(location.id)}/${encodedPath}`

@@ -139,7 +139,8 @@ The BFF in `bff/` is an Express server that proxies data-plane requests to per-p
 - Supports streaming (SSE, file downloads), multipart uploads, and binary responses
 - Forwards the user's Bearer token
 - Discovers storage backend services via K8s API with in-flight deduplication and TTL cache
-- Rate limiting per client IP
+- Rate limiting per client IP and project, uploads counted apart (`RATE_LIMIT_MAX`, `RATE_LIMIT_UPLOAD_MAX`)
+- No limit on the duration of an upload while data keeps arriving; stalled uploads are ended (`requestTimeouts.ts`)
 - Proxy header sanitization (strips and rewrites `x-forwarded-*` headers)
 - Namespace validation against K8s naming regex
 - Graceful shutdown on SIGTERM

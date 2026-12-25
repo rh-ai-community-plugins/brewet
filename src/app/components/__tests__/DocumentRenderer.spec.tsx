@@ -168,8 +168,8 @@ describe('DocumentRenderer', () => {
     });
   });
 
-  it('should not call viewFile for image files', async () => {
-    const file: FileInfo = { name: 'logo.svg', isDirectory: false, size: 500 };
+  it('should not call viewFile for image files other than SVG', async () => {
+    const file: FileInfo = { name: 'logo.png', isDirectory: false, size: 500 };
     render(<DocumentRenderer {...defaultProps} file={file} />);
 
     await waitFor(() => {
@@ -177,6 +177,27 @@ describe('DocumentRenderer', () => {
     });
 
     expect(mockStorageService.viewFile).not.toHaveBeenCalled();
+  });
+
+  it('should render an SVG file as an image with its type, outside the origin of the page', async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text fill="#000">50% \u6587</text></svg>';
+    mockStorageService.viewFile.mockResolvedValue(svg);
+    const file: FileInfo = { name: 'logo.SVG', isDirectory: false, size: 500 };
+    render(<DocumentRenderer {...defaultProps} file={file} />);
+
+    const src = (await screen.findByTestId('preview-image')).getAttribute('src') as string;
+    const [type, data] = src.split(/,(.*)/s);
+    expect(type).toBe('data:image/svg+xml;charset=utf-8');
+    expect(decodeURIComponent(data)).toBe(svg);
+  });
+
+  it('should show an error alert when an SVG file cannot be loaded', async () => {
+    mockStorageService.viewFile.mockRejectedValue(new Error('File not found'));
+    const file: FileInfo = { name: 'logo.svg', isDirectory: false, size: 500 };
+    render(<DocumentRenderer {...defaultProps} file={file} />);
+
+    expect(await screen.findByText('File not found')).toBeInTheDocument();
+    expect(screen.queryByTestId('preview-image')).not.toBeInTheDocument();
   });
 
   it('should not hide spinner when prior fetch is aborted due to prop change', async () => {
