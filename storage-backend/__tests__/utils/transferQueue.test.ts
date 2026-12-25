@@ -254,4 +254,20 @@ describe('TransferQueue', () => {
       expect(queue.getJob('nonexistent')).toBeUndefined();
     });
   });
+
+  it('forgets finished jobs also while another job never ends', async () => {
+    let time = 1_000_000;
+    const now = jest.spyOn(Date, 'now').mockImplementation(() => time);
+    try {
+      queue.queueJob('cross-storage', makeFiles(1), () => new Promise(() => {}), makeDestination());
+      for (let i = 0; i < 20; i++) {
+        queue.queueJob('cross-storage', makeFiles(1), immediateExecutor(), makeDestination());
+        await new Promise((resolve) => setImmediate(resolve));
+        time += 30 * 60 * 1000;
+      }
+      expect((queue as unknown as { jobs: Map<string, unknown> }).jobs.size).toBeLessThan(6);
+    } finally {
+      now.mockRestore();
+    }
+  });
 });

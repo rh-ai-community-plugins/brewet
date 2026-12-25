@@ -103,6 +103,10 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration.
 
+### Updating the storage backend
+
+Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. The storage backend restarts with the version that belongs to the plugin; running transfers are interrupted, so wait for them to finish first.
+
 ### Deleting Brewet
 
 Click the trash icon to delete the storage backend from the project. This removes the Deployment, Service, NetworkPolicy, and settings Secret. A confirmation dialog warns you before proceeding. This does not delete your S3 data or PVCs — only the Brewet backend resources.
@@ -264,6 +268,14 @@ This step only appears if any of the selected files already exist at the destina
 A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
 
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer completes, the Storage Browser file listing refreshes automatically.
+
+When you cancel a move, files that were already moved stay at the destination, because their source is gone. Files that were not moved stay at the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
+
+When you cancel a copy, the files already copied are removed from the destination. The dialog tells you if some copies could not be removed.
+
+A file that another transfer or import is using waits until that one is done. The other files continue meanwhile.
+
+If the dialog says that the project runs an older storage backend, it cannot tell which files were moved and removes nothing. Update the storage backend as described in [Updating the storage backend](#updating-the-storage-backend).
 
 ## Storage Management
 
