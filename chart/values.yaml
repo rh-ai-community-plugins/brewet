@@ -88,6 +88,15 @@ bff:
     port: 3000
     # -- BFF container port. Valid range: 1-65535.
     targetPort: 3000
+  # Requests allowed per project, client address and BFF pod, so that one client
+  # cannot take the whole BFF. The users of a project may share one address,
+  # because the dashboard's proxy can hide theirs: do not set these for one user.
+  # Must be positive integers (>= 1).
+  rateLimit:
+    # -- Uploaded files per minute. The UI sends one request per file.
+    uploadsPerMinute: 30000
+    # -- All other requests per minute (listings, previews, downloads, ...).
+    requestsPerMinute: 6000
   resources:
     limits:
       cpu: 200m

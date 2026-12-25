@@ -231,6 +231,7 @@ class StorageService {
     path: string,
     file: File,
     signal?: AbortSignal,
+    onWaiting?: (isWaiting: boolean) => void,
   ): Promise<Response> {
     const encodedPath = base64Encode(path);
     if (location.type === 's3') {
@@ -239,6 +240,7 @@ class StorageService {
         `/objects/upload/${encodeURIComponent(location.id)}/${encodedPath}`,
         file,
         signal,
+        onWaiting,
       );
     }
     return apiClient.uploadFile(
@@ -246,6 +248,7 @@ class StorageService {
       `/local/files/${encodeURIComponent(location.id)}/${encodedPath}`,
       file,
       signal,
+      onWaiting,
     );
   }
 

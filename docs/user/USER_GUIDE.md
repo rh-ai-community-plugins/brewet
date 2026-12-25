@@ -148,6 +148,8 @@ Each file shows its upload status:
 - **Error** — Upload failed
 - **Cancelled** — Upload was cancelled by the user
 
+If the server is busy, the window says that it is waiting, and the upload continues by itself.
+
 Click **Cancel Upload** to abort all remaining uploads. The modal cannot be closed while uploads are active. When you close the modal after uploads finish, the file listing refreshes automatically.
 
 ![upload.png](img/upload.png)

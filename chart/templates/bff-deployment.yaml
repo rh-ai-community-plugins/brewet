@@ -37,6 +37,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- /* Not there after an upgrade with --reuse-values: the BFF then uses its defaults */}}
+            {{- with .Values.bff.rateLimit }}
+            {{- if or (lt (int64 .uploadsPerMinute) 1) (lt (int64 .requestsPerMinute) 1) }}
+            {{- fail "bff.rateLimit.uploadsPerMinute and bff.rateLimit.requestsPerMinute must be positive integers" }}
+            {{- end }}
+            - name: RATE_LIMIT_UPLOAD_MAX
+              value: {{ .uploadsPerMinute | int64 | quote }}
+            - name: RATE_LIMIT_MAX
+              value: {{ .requestsPerMinute | int64 | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.bff.service.targetPort | int }}

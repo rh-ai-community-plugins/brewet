@@ -1,3 +1,5 @@
+import { fetchWhenAllowed } from '~/app/utils/fetchWhenAllowed';
+
 const BFF_BASE = process.env.BFF_BASE_URL || '/brewet/api';
 
 export class ApiError extends Error {
@@ -74,14 +76,21 @@ export const apiClient = {
     return handleResponse<T>(response);
   },
 
-  async uploadFile(namespace: string, path: string, file: File, signal?: AbortSignal): Promise<Response> {
+  /** Waits and tries again while the server refuses the upload with 429. */
+  async uploadFile(
+    namespace: string,
+    path: string,
+    file: File,
+    signal?: AbortSignal,
+    onWaiting?: (isWaiting: boolean) => void,
+  ): Promise<Response> {
     const formData = new FormData();
     formData.append('file', file);
-    const response = await fetch(buildUrl(namespace, path), {
+    const response = await fetchWhenAllowed(buildUrl(namespace, path), {
       method: 'POST',
       body: formData,
       signal,
-    });
+    }, onWaiting);
     if (!response.ok) {
       const body = await response.text().catch(() => '');
       throw new ApiError(body || response.statusText, response.status, response.statusText);
