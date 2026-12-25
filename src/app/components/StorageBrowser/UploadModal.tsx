@@ -40,6 +40,7 @@ const UploadModal: React.FC<UploadModalProps> = ({
 }) => {
   const [uploads, setUploads] = useState<UploadState[]>([]);
   const [uploadStatusIcon, setUploadStatusIcon] = useState<'inProgress' | 'success' | 'danger'>('inProgress');
+  const [isWaiting, setIsWaiting] = useState(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
   const handleFileDrop = useCallback(
@@ -91,6 +92,7 @@ const UploadModal: React.FC<UploadModalProps> = ({
             filePath,
             item.file,
             controller.signal,
+            setIsWaiting,
           );
           setUploads((prev) =>
             prev.map((u) =>
@@ -181,7 +183,9 @@ const UploadModal: React.FC<UploadModalProps> = ({
           {uploads.length > 0 && (
             <MultipleFileUploadStatus
               statusToggleText={
-                uploads.some((u) => u.status === 'cancelled')
+                isWaiting
+                  ? `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded. The server is busy: waiting to continue.`
+                  : uploads.some((u) => u.status === 'cancelled')
                   ? `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded (cancelled)`
                   : `${uploads.filter((u) => u.status === 'done').length} of ${uploads.length} files uploaded`
               }

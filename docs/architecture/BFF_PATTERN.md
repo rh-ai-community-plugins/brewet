@@ -100,10 +100,11 @@ bff/
   src/
     server.ts               # Express app with health, CORS, logging, and storage proxy
     shutdown.ts             # Graceful SIGTERM shutdown handler
+    requestTimeouts.ts      # Lets long uploads through, ends stalled ones
     routes/
       storageProxy.ts       # Proxy: /api/:namespace/* → storage backend
     middleware/
-      rateLimiter.ts        # Per-client-IP rate limiting
+      rateLimiter.ts        # Per-client-IP rate limiting, uploads apart
     utils/
       k8sClient.ts          # K8s API caller with typed K8sHttpError
       serviceDiscovery.ts   # Resolve namespace → storage backend URL with TTL cache
@@ -112,6 +113,8 @@ bff/
     storageProxy.test.ts
     serviceDiscovery.test.ts
     rateLimiter.test.ts
+    rateLimits.test.ts
+    requestTimeouts.test.ts
     shutdown.test.ts
     k8sClient.test.ts
 ```

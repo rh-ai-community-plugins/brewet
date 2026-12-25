@@ -237,9 +237,25 @@ Key values in `chart/values.yaml`:
 | `bff.image.repository` | `quay.io/rh-ai-community-plugins/brewet-bff` | BFF container image |
 | `bff.image.tag` | `""` (defaults to appVersion) | BFF image tag |
 | `bff.service.port` | `3000` | BFF Service port |
+| `bff.rateLimit.uploadsPerMinute` | `30000` | Files that can be uploaded per minute (see [Request Limits](#request-limits)) |
+| `bff.rateLimit.requestsPerMinute` | `6000` | All other requests per minute |
 | `bff.resources.requests.cpu` | `100m` | BFF CPU request |
 | `bff.resources.requests.memory` | `128Mi` | BFF memory request |
 | `bff.resources.limits.cpu` | `200m` | BFF CPU limit |
 | `bff.resources.limits.memory` | `256Mi` | BFF memory limit |
 
 For the complete list, see [`chart/values.yaml`](../../chart/values.yaml).
+
+### Request Limits
+
+The BFF limits how many requests it accepts per minute, so that one client that sends requests in a loop cannot take the whole service. Normal use does not reach the limits.
+
+- They apply per project, client address and BFF pod. The dashboard's proxy can hide the users' addresses, and then **all users of a project share the same limits**. Set them for all of them together.
+- Uploads are counted apart, because the UI sends one request per file: a folder of 5,000 files makes 5,000 requests.
+- Over a limit, the BFF answers `429` with a `Retry-After` header. The upload window then waits and continues by itself.
+
+Without the chart, set the environment variables `RATE_LIMIT_UPLOAD_MAX` and `RATE_LIMIT_MAX` on the BFF. `RATE_LIMIT_WINDOW_MS` changes the period, from 1,000 to 3,600,000 ms (default 60,000). A value that cannot be used is reported in the BFF's log, and the default is used instead.
+
+### Long Uploads
+
+The BFF does not limit how long an upload takes, as long as data keeps arriving. It ends an upload that brings less than 16 KiB in a minute. The dashboard and the OpenShift router in front of the BFF have their own limits.

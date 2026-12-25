@@ -291,6 +291,28 @@ describe('storageService', () => {
     });
   });
 
+  describe('uploadFile', () => {
+    it.each([
+      ['s3', '/objects/upload/loc/YS50eHQ'],
+      ['pvc', '/local/files/loc/YS50eHQ'],
+    ] as const)('should pass everything on for %s', async (type, path) => {
+      const file = new File(['a'], 'a.txt');
+      const { signal } = new AbortController();
+      const onWaiting = jest.fn();
+
+      await storageService.uploadFile(
+        'test-ns',
+        { id: 'loc', name: 'loc', type, status: 'available' },
+        'a.txt',
+        file,
+        signal,
+        onWaiting,
+      );
+
+      expect(mockApiClient.uploadFile).toHaveBeenCalledWith('test-ns', path, file, signal, onWaiting);
+    });
+  });
+
   describe('downloadFile', () => {
     it('should return S3 download URL', async () => {
       mockApiClient.getDownloadUrl.mockReturnValue('/brewet/api/ns/objects/download/bucket/encoded');
