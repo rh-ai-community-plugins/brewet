@@ -5,6 +5,7 @@ import { findStorageContainer, startsNewPod, updateDeployment } from '~/app/util
 import {
   deleteResource,
   findMissingSecrets,
+  K8sError,
   readResource,
   replaceResource,
   UnclearWriteError,
@@ -32,6 +33,13 @@ async function fetchBffNamespace(): Promise<string> {
 
 /** How many pods to start again, if there was more than one */
 const REPLICAS_ANNOTATION = 'brewet/replicas-before-stop';
+const MAX_NOTED_REPLICAS = 99;
+
+/** One, unless the note is a sensible number: it can be edited by hand */
+const replicasFromNote = (note = ''): number => {
+  const replicas = /^\d+$/.test(note) ? Number(note) : 1;
+  return replicas >= 1 && replicas <= MAX_NOTED_REPLICAS ? replicas : 1;
+};
 
 /** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
 async function saveContainer(project: string, update: ContainerUpdate): Promise<CreateResourceResult[]> {
@@ -105,7 +113,7 @@ export function useBrewetContainer() {
   }, [refreshContainerStatus]);
 
   const scaleReplicas = useCallback(
-    async (replicas: number, isMoreThanOneNoted = false) => {
+    async (replicas: number, isNoted = false) => {
       if (!selectedProject) return;
 
       controllerRef.current?.abort();
@@ -115,20 +123,7 @@ export function useBrewetContainer() {
 
       try {
         const url = `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}`;
-        if (isMoreThanOneNoted) {
-          await replaceResource<Deployment>(url, (current) => ({
-            ...current,
-            metadata: {
-              ...current.metadata,
-              annotations: {
-                ...current.metadata.annotations,
-                // Not if someone else has stopped it already
-                ...(current.spec.replicas && { [REPLICAS_ANNOTATION]: String(current.spec.replicas) }),
-              },
-            },
-            spec: { ...current.spec, replicas },
-          }), controller.signal);
-        } else await writeResource(
+        const scale = () => writeResource(
           'PUT',
           `${url}/scale`,
           {
@@ -139,6 +134,23 @@ export function useBrewetContainer() {
           },
           controller.signal,
         );
+        const scaleWithNote = () => replaceResource<Deployment>(url, (current) => ({
+          ...current,
+          metadata: {
+            ...current.metadata,
+            annotations: {
+              ...current.metadata.annotations,
+              // Not if someone else has stopped it already
+              ...(current.spec.replicas && { [REPLICAS_ANNOTATION]: String(current.spec.replicas) }),
+            },
+          },
+          spec: { ...current.spec, replicas },
+        }), controller.signal).catch((err: unknown) => {
+          // The user may be allowed to scale the Deployment, but not to change it
+          if (err instanceof K8sError && err.status === 403) return scale();
+          throw err;
+        });
+        await (isNoted ? scaleWithNote() : scale());
         scheduleRefresh();
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -153,7 +165,7 @@ export function useBrewetContainer() {
 
   const notedReplicas = containerInfo?.deployment?.metadata.annotations?.[REPLICAS_ANNOTATION];
   const startContainer = useCallback(
-    () => scaleReplicas(Math.max(1, parseInt(notedReplicas ?? '', 10) || 1)),
+    () => scaleReplicas(replicasFromNote(notedReplicas)),
     [scaleReplicas, notedReplicas],
   );
   // Also if a number was noted before, which may no longer be right

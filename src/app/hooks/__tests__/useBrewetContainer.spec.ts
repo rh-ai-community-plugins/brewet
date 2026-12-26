@@ -142,6 +142,52 @@ describe('useBrewetContainer', () => {
     await stopAndStart(3);
   });
 
+  describe('with a note of the number of pods', () => {
+    const { deployment: path } = paths('one');
+    let cluster: FakeCluster;
+    const open = async (replicas: number, note?: string) => {
+      cluster = new FakeCluster();
+      addProject(cluster, 'one');
+      const deployment = cluster.get(path);
+      deployment.spec.replicas = replicas;
+      if (note !== undefined) deployment.metadata.annotations = { 'brewet/replicas-before-stop': note };
+      cluster.add(path, deployment);
+      global.fetch = cluster.fetch as unknown as typeof fetch;
+      localStorage.setItem('brewet.selected-project', 'one');
+      const { result } = renderHook(() => useBrewetContainer(), { wrapper });
+      await waitFor(() => expect(result.current.containerInfo?.replicas).toBe(replicas));
+      return result;
+    };
+
+    it.each([['3', 3], ['0', 1], ['-4', 1], ['3abc', 1], ['', 1], ['1e9', 1], ['100000', 1], ['9999999999', 1]])(
+      'starts from the note "%s" with %i',
+      async (note, expected) => {
+        const result = await open(0, note);
+        await act(async () => result.current.startContainer());
+        expect(cluster.get(path).spec.replicas).toBe(expected);
+      },
+    );
+
+    it('stops without the note if the user may only scale', async () => {
+      const result = await open(3);
+      global.fetch = ((url: string, init?: RequestInit) =>
+        init?.method === 'PUT' && url.endsWith('/brewet-storage-backend')
+          ? Promise.resolve({ ok: false, status: 403, text: () => Promise.resolve('forbidden') } as Response)
+          : cluster.fetch(url, init)) as unknown as typeof fetch;
+      await act(async () => result.current.stopContainer());
+      expect(cluster.get(path).spec.replicas).toBe(0);
+    });
+
+    it('keeps the note if someone else has stopped it already', async () => {
+      const result = await open(3, '3');
+      const deployment = cluster.get(path);
+      deployment.spec.replicas = 0;
+      cluster.add(path, deployment);
+      await act(async () => result.current.stopContainer());
+      expect(cluster.get(path).metadata.annotations).toEqual({ 'brewet/replicas-before-stop': '3' });
+    });
+  });
+
   it('should delete all four resources including settings secret', async () => {
     localStorage.setItem('brewet.selected-project', 'test-ns');
 
