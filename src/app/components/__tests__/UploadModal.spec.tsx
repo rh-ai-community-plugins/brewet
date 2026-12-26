@@ -132,11 +132,11 @@ describe('UploadModal', () => {
     }) as unknown as typeof fetch;
   });
 
-  const modal = (currentPath: string) => (
+  const modal = (currentPath: string, namespace = 'ns') => (
     <Profiler id="modal" onRender={onRender}>
       <UploadModal
         isOpen
-        namespace="ns"
+        namespace={namespace}
         location={{ id: 'bucket', name: 'bucket', type: 's3', status: 'available' }}
         currentPath={currentPath}
         onClose={onClose}
@@ -372,6 +372,23 @@ describe('UploadModal', () => {
       expect(sent()).toEqual(['old/a.txt', 'old/b.txt', 'new/c.txt']);
       expect(cancelled).toEqual([]);
       expect(onComplete).toHaveBeenCalledTimes(1);
+    });
+
+    it('uploads each file to the project that was open when it was added', async () => {
+      answerUpload = () => undefined;
+      const { unmount } = render(modal('', 'one'));
+      await drop('a.txt');
+
+      unmount();
+      render(modal('', 'two'));
+      expect(row('one: bucket/a.txt')).toBeInTheDocument();
+      await drop('a.txt');
+      await act(async () => uploads[0].answer(json(200, {})));
+      await act(async () => uploads[1].answer(json(200, {})));
+
+      expect(await screen.findByText('2 of 2 files uploaded')).toBeInTheDocument();
+      const urls = (global.fetch as jest.Mock).mock.calls.map(([url]) => url);
+      expect(urls).toEqual([expect.stringContaining('/p/one/'), expect.stringContaining('/p/two/')]);
     });
 
     it('keeps what became of the files until the window is closed', async () => {
