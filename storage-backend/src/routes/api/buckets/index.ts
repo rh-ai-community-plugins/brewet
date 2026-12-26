@@ -40,7 +40,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
   fastify.post('/', async (req: FastifyRequest, reply: FastifyReply) => {
     const { s3Client } = getS3Config();
-    const { bucketName } = req.body as { bucketName: string };
+    const { bucketName } = (req.body ?? {}) as { bucketName: string };
 
     const validationError = validateBucketName(bucketName);
     if (validationError) {

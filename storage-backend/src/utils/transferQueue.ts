@@ -81,6 +81,8 @@ export class TransferQueue extends EventEmitter {
 
   constructor(concurrency: number) {
     super();
+    // One for each open progress stream
+    this.setMaxListeners(0);
     this.limiter = pLimit(concurrency);
     this.metadataLimiter = pLimit(20);
   }

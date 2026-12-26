@@ -37,6 +37,8 @@ import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
   createProgressTransform,
   multipartSettings,
+  INCOMPLETE_UPLOAD,
+  isIncompleteUpload,
   receiveFile,
   sendStream,
   uploadWithCleanup,
@@ -617,6 +619,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         if (err.name === 'AbortError' || data.file.errored instanceof UploadAbortedError) {
           return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
         }
+        if (isIncompleteUpload(data.file.errored)) return reply.code(400).send(INCOMPLETE_UPLOAD);
         console.error('Upload failed:', e);
         return reply.code(500).send({
           error: 'InternalError',

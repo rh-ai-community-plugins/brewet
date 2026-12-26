@@ -24,7 +24,13 @@ import {
 import { formatFileSize, getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
 import { cancelSignal, noteMayBeStored, uploadHooks } from '../../../utils/cancellableUploads';
-import { receiveFile, sendStream, UploadAbortedError } from '../../../utils/streamHelpers';
+import {
+  INCOMPLETE_UPLOAD,
+  isIncompleteUpload,
+  receiveFile,
+  sendStream,
+  UploadAbortedError,
+} from '../../../utils/streamHelpers';
 
 function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof SecurityError) {
@@ -42,6 +48,7 @@ function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof UploadAbortedError) {
     return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
   }
+  if (isIncompleteUpload(error)) return reply.code(400).send(INCOMPLETE_UPLOAD);
   if (error instanceof StorageError) {
     if (error.message.includes('Disk full')) {
       return reply.code(507).send({ error: 'Insufficient Storage', message: error.message });

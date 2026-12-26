@@ -236,7 +236,7 @@ describe('an upload that does not arrive completely', () => {
   ])('is refused when a %s body stops too early', async (_label, size) => {
     const response = await upload('cut.bin', randomBytes(size), { unterminated: true });
 
-    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response).toMatchObject({ status: 400, body: { message: expect.stringContaining('incomplete') } });
     expect(fs.readdirSync(dir)).toEqual([]);
   });
 });

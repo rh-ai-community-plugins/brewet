@@ -150,7 +150,7 @@ describe('an upload that does not arrive completely', () => {
   ])('is refused when a %s body stops too early', async (_label, size) => {
     const response = await upload(randomBytes(size), { unterminated: true });
 
-    expect(response.status).toBe(500);
+    expect(response).toMatchObject({ status: 400, body: { message: expect.stringContaining('incomplete') } });
     expect(s3.objects.size).toBe(0);
     expect(s3.unfinished.size).toBe(0);
   });

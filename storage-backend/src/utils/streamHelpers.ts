@@ -38,6 +38,15 @@ export class UploadAbortedError extends Error {
   }
 }
 
+/** Whether the multipart parser found that a body stopped before its closing boundary. */
+export const isIncompleteUpload = (err: unknown): boolean =>
+  err instanceof Error && /unexpected end of /i.test(err.message);
+
+export const INCOMPLETE_UPLOAD = {
+  error: 'Bad Request',
+  message: 'The upload is incomplete: the end of the multipart body is missing',
+};
+
 /**
  * Sends a stream as the answer, and closes it when the answer is over: sent, given up by the
  * client (even before this call), or without a body (HEAD). If the stream fails part-way, Fastify

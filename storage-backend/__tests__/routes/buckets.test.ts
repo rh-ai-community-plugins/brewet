@@ -43,6 +43,12 @@ beforeEach(() => {
   s3Mock.reset();
 });
 
+it('refuses to create a bucket without a name', async () => {
+  for (const payload of [undefined, {}]) {
+    expect((await app.inject({ method: 'POST', url: '/api/buckets', payload })).statusCode).toBe(400);
+  }
+});
+
 describe('GET /api/buckets', () => {
   it('lists accessible buckets with s3Connected flag', async () => {
     s3Mock.on(ListBucketsCommand).resolves({

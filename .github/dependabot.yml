@@ -55,6 +55,9 @@ updates:
         update-types: ['version-update:semver-major']
       - dependency-name: typescript
         update-types: ['version-update:semver-major']
+      # Must fit the Node.js version of the images
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
 
   # Storage backend
   - package-ecosystem: npm
@@ -71,6 +74,9 @@ updates:
       - dependency-name: eslint
         update-types: ['version-update:semver-major']
       - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # Must fit the Node.js version of the images
+      - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']
       # ES modules only, while this package compiles to CommonJS
       - dependency-name: p-limit
