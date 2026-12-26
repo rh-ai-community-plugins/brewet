@@ -1,0 +1,103 @@
+version: 2
+
+# Weekly update pull requests against `dev`, the integration branch. Dependabot reads this file
+# from the default branch, and opens security updates apart from it, against the default branch.
+#
+# Minor and patch updates come as one pull request per folder, majors one by one.
+updates:
+  # Frontend
+  - package-ecosystem: npm
+    directory: "/"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      frontend-minor-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+    ignore:
+      # The plugin shares these with the dashboard that loads it, which decides their majors:
+      # see `shared` in config/webpack.common.js. A newer major here would not match its copy.
+      - dependency-name: '@openshift/dynamic-plugin-sdk'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@patternfly/*'
+        update-types: ['version-update:semver-major']
+      - dependency-name: react
+        update-types: ['version-update:semver-major']
+      - dependency-name: react-dom
+        update-types: ['version-update:semver-major']
+      - dependency-name: react-router-dom
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@types/react'
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@types/react-dom'
+        update-types: ['version-update:semver-major']
+      # eslint 9 needs another configuration format, and @typescript-eslint 8 a TypeScript below 6.1.
+      - dependency-name: eslint
+        update-types: ['version-update:semver-major']
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+
+  # BFF
+  - package-ecosystem: npm
+    directory: "/bff"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      bff-minor-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+    ignore: # As for the frontend
+      - dependency-name: eslint
+        update-types: ['version-update:semver-major']
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+
+  # Storage backend
+  - package-ecosystem: npm
+    directory: "/storage-backend"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      storage-backend-minor-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+    ignore: # As for the frontend
+      - dependency-name: eslint
+        update-types: ['version-update:semver-major']
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # ES modules only, while this package compiles to CommonJS
+      - dependency-name: p-limit
+        update-types: ['version-update:semver-major']
+      - dependency-name: http-proxy-agent
+        update-types: ['version-update:semver-major']
+      - dependency-name: https-proxy-agent
+        update-types: ['version-update:semver-major']
+
+  # Base images. They use the tag `latest`, so nothing comes until a version or digest is set.
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/bff"
+      - "/storage-backend"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+
+  # Actions of the CI workflows
+  - package-ecosystem: github-actions
+    directory: "/"
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ['*']
