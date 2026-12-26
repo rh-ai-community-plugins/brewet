@@ -36,12 +36,13 @@ import { joinS3Key } from '../../../utils/s3Key';
 import { describeS3Error, handleS3Error } from '../../../utils/s3-errors';
 import {
   createProgressTransform,
-  discardBody,
   multipartSettings,
   receiveFile,
   sendStream,
   uploadWithCleanup,
+  UploadAbortedError,
 } from '../../../utils/streamHelpers';
+import { cancelSignal, noteMayBeStored, uploadHooks } from '../../../utils/cancellableUploads';
 import { transferQueue, TransferFileJob, TransferJobDestination } from '../../../utils/transferQueue';
 import { destinationKey, entryKey, noteWrite, StoragePath, withPaths } from '../../../utils/transferPaths';
 
@@ -551,7 +552,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
   // Upload an object
   fastify.post(
     '/upload/:bucketName/:encodedKey',
-    { onSend: (req) => discardBody(req.raw) },
+    uploadHooks,
     async (req: FastifyRequest, reply: FastifyReply) => {
       const { bucketName, encodedKey } = req.params as { bucketName: string; encodedKey: string };
       const { s3Client } = getS3Config();
@@ -573,8 +574,16 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       let data;
       try {
-        data = await receiveFile(req, maxSize, () => new Error(tooLargeMessage));
-      } catch {
+        data = await receiveFile(
+          req,
+          maxSize,
+          () => new Error(tooLargeMessage),
+          cancelSignal(req.raw),
+        );
+      } catch (e) {
+        if (e instanceof UploadAbortedError) {
+          return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
+        }
         return reply.status(400).send({ error: 'Bad Request', message: 'Invalid multipart request' });
       }
 
@@ -595,6 +604,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         await uploadWithCleanup(upload);
         return reply.send({ message: 'Object uploaded successfully' });
       } catch (e) {
+        // The SDK stores the object only after reading the file to its end. An error after that can
+        // come from a retry of a request that did store it
+        if (data.file.readableEnded && !isInvalidProxyError(e)) noteMayBeStored(req.raw);
         if (data.file.truncated) {
           return reply.code(413).send({ error: 'Payload Too Large', message: tooLargeMessage });
         }
@@ -602,7 +614,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           return handleS3Error(e, reply);
         }
         const err = e as Error;
-        if (err.name === 'AbortError') {
+        if (err.name === 'AbortError' || data.file.errored instanceof UploadAbortedError) {
           return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
         }
         console.error('Upload failed:', e);
