@@ -388,7 +388,7 @@ describe('UploadModal', () => {
 
       expect(await screen.findByText('2 of 2 files uploaded')).toBeInTheDocument();
       const urls = (global.fetch as jest.Mock).mock.calls.map(([url]) => url);
-      expect(urls).toEqual([expect.stringContaining('/p/one/'), expect.stringContaining('/p/two/')]);
+      expect(urls).toEqual([expect.stringContaining('/api/one/'), expect.stringContaining('/api/two/')]);
     });
 
     it('keeps what became of the files until the window is closed', async () => {
