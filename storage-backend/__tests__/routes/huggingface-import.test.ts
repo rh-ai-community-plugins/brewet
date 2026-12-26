@@ -573,7 +573,7 @@ describe('POST /api/objects/huggingface-import', () => {
         req.end = jest.fn(() => {
           cb(errorStream);
           process.nextTick(() => {
-            errorStream.destroy(new Error('Simulated network error'));
+            errorStream.destroy(Object.assign(new Error('aborted'), { code: 'ECONNRESET' }));
           });
         });
         return req;
@@ -598,7 +598,9 @@ describe('POST /api/objects/huggingface-import', () => {
       // Invoke the executor — expect it to reject due to stream error
       await expect(
         capturedExecutor!(capturedFiles[0], new AbortController().signal, jest.fn()),
-      ).rejects.toThrow('Simulated network error');
+      ).rejects.toThrow(
+        '"model.bin" was not transferred: the connection was interrupted',
+      );
 
       expect(await fs.readdir(destDir)).toEqual(['model.bin']);
       expect(await fs.readFile(path.join(destDir, 'model.bin'), 'utf8')).toBe('earlier');
