@@ -450,6 +450,85 @@ describe('Restarting the storage backend', () => {
     await waitFor(() => expect(screen.getByText(/Brewet is running/)).toBeInTheDocument(), { timeout: 7000 });
   }, 10000);
 
+  const changeDeployment = (change: (deployment: any) => void) => {
+    const deployment = cluster.get(one.deployment);
+    change(deployment);
+    cluster.add(one.deployment, deployment);
+  };
+
+  it('should warn before and tell after saving, also when the status can no longer be read', async () => {
+    jest.useFakeTimers();
+    try {
+      changeDeployment((d) => { d.status = {}; });
+      await open();
+      await goTo('Review');
+      let isSaving = false;
+      cluster.intercept = (method, path) =>
+        (method === 'GET' && path === one.deployment && !isSaving ? { status: 500, body: { message: 'overloaded' } } : undefined);
+      await act(async () => { await jest.advanceTimersByTimeAsync(16_000); });
+      expect(screen.getByText('Error')).toBeInTheDocument();
+      expect(screen.getByText(/running transfers stop/)).toBeInTheDocument();
+
+      isSaving = true;
+      const { intercept } = cluster;
+      cluster.intercept = (method, path) => {
+        if (method === 'PUT' && path === one.deployment) isSaving = false;
+        return intercept(method, path);
+      };
+      await save();
+      expect(screen.getByText(/status of Brewet cannot be read/)).toBeInTheDocument();
+      await restarted();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['deleted', () => cluster.objects.delete(one.deployment), /Brewet was deleted/],
+    ['stopped', () => changeDeployment((d) => { d.spec.replicas = 0; d.metadata.generation += 1; }), /Brewet was stopped/],
+  ])('should show after saving that Brewet was %s by someone else', async (_name, change, message) => {
+    await open();
+    await goTo('Review');
+    await save();
+    expect(await screen.findByText(/Brewet is starting/)).toBeInTheDocument();
+    change();
+    expect(await screen.findByText(message, {}, { timeout: 7000 })).toBeInTheDocument();
+    expect(screen.queryByText(/Brewet is starting/)).not.toBeInTheDocument();
+  }, 10000);
+
+  it('should not open the form of the next project when the saved one is removed', async () => {
+    await open();
+    await goTo('Review');
+    await save();
+    await screen.findByRole('dialog', { name: 'Configuration saved' });
+    cluster.objects.delete('/apis/project.openshift.io/v1/projects/one');
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await closed();
+    // It can be opened for the next one
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Brewet configuration' }));
+    expect(await screen.findByText('Project: two', { selector: '.pf-v6-c-modal-box__description' })).toBeInTheDocument();
+    await loaded();
+  });
+
+  it.each([1, 0])('should tell that a paused Deployment does not start the new version (%s replicas)', async (replicas) => {
+    changeDeployment((d) => { d.spec.paused = true; d.spec.replicas = replicas; });
+    await open();
+    await goTo('Review');
+    expect(screen.getByText(/new version will not start yet/)).toBeInTheDocument();
+    expect(screen.getByText('oc rollout resume deployment/brewet-storage-backend -n one')).toBeInTheDocument();
+    expect(screen.queryByText('Saving restarts the storage backend')).not.toBeInTheDocument();
+    await save();
+    await closed();
+    expect(cluster.get(one.deployment).spec.paused).toBe(true);
+  });
+
+  it('should not speak of a paused Deployment if there is no new version', async () => {
+    changeDeployment((d) => { d.spec.paused = true; container(d).image = CONTAINER_IMAGE_DEFAULT; });
+    await open();
+    await goTo('Review');
+    expect(screen.queryByText(/new version will not start yet/)).not.toBeInTheDocument();
+  });
+
   it('should not warn if no pod is replaced', async () => {
     const deployment = cluster.get(one.deployment);
     container(deployment).image = CONTAINER_IMAGE_DEFAULT;

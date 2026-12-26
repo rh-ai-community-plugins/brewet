@@ -89,6 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Uploading many files is no longer slower the more files there are. In a test with 5,000 small files, 50 to 60 files a second were uploaded instead of 1 to 2. With more than 100 files, the window shows 100 of them, failed ones first, and more on request ([#234](https://github.com/rh-ai-community-plugins/brewet/issues/234))
 - Adding files during an upload no longer cancels the ones that wait. The new files are put at the end of the queue. Of two files with the same name and folder, only the first is uploaded, and the window says so. A file removed from the list is no longer uploaded. Going back in the browser no longer drops the waiting files: the uploads go on, and the Storage Browser shows them again. The browser asks before the page is closed during an upload ([#234](https://github.com/rh-ai-community-plugins/brewet/issues/234))
 - When the storage locations cannot be loaded, the Storage Browser shows the error and a **Retry** button instead of "No storage locations found". If only the buckets or only the PVCs cannot be loaded, the others are shown together with the error ([#234](https://github.com/rh-ai-community-plugins/brewet/issues/234))
+- When the Storage Browser is opened during an upload and the storage locations cannot be loaded, the upload window is shown all the same, so that the uploads can be seen and cancelled ([#241](https://github.com/rh-ai-community-plugins/brewet/pull/241))
+- When Brewet is stopped or cannot be reached, uploads that were never sent no longer say "It may have been stored" ([#241](https://github.com/rh-ai-community-plugins/brewet/pull/241))
+- Small problems with the status of Brewet ([#240](https://github.com/rh-ai-community-plugins/brewet/issues/240)):
+  - On a slow cluster, Brewet no longer stays on **Starting** because each read of the status cancelled the one before
+  - The warning before a restart and the window after saving are also shown when the status cannot be read at that moment
+  - The window after saving tells if someone else stops or deletes Brewet meanwhile, and is closed if the project is removed. Before, the form of another project appeared in its place
+  - The form tells that a paused Deployment does not start the new version, and how to resume it
+  - Start runs as many replicas as there were before Stop, instead of one
 - In the upload window, screen readers now announce the start and the end of an upload, not the progress of each file, and the keyboard focus stays in the window when a row or button goes away
 
 ## [0.1.2] - 2026-08-03

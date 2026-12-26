@@ -356,6 +356,45 @@ describe('BrewetContext', () => {
       expect(status()).toBe('running');
     });
 
+    /** Answers after some seconds, unless it is cancelled */
+    const slow = (seconds: number, body: unknown) => (_url: string, { signal }: RequestInit) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(answer(body)), seconds * 1000);
+        signal!.addEventListener('abort', () => { clearTimeout(timer); reject(signal!.reason); });
+      });
+
+    it('waits for a slow answer instead of asking again', async () => {
+      const status = await start();
+      fetchMock.mockClear();
+      fetchMock.mockImplementation(slow(12, deployment(1)));
+      await pass(15);
+      expect(status()).toBe('starting');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await pass(5);
+      expect(status()).toBe('running');
+    });
+
+    it('asks at once when told to, also while an answer is pending', async () => {
+      const { result } = renderHook(() => useBrewetContext(), { wrapper });
+      fetchMock.mockImplementation(slow(30, deployment(0)));
+      await act(async () => result.current.setSelectedProject('ns'));
+      fetchMock.mockResolvedValue(answer(deployment(1)));
+      await act(async () => result.current.refreshContainerStatus());
+      expect(result.current.containerStatus).toBe('running');
+    });
+
+    it('takes a read without any answer for failed', async () => {
+      const status = await start();
+      fetchMock.mockImplementation(slow(10_000, deployment(1)));
+      await pass(60);
+      expect(status()).toBe('starting');
+      await pass(150);
+      expect(status()).toBe('error');
+      fetchMock.mockResolvedValue(answer(deployment(1)));
+      await pass(90);
+      expect(status()).toBe('running');
+    });
+
     it('shows an error when the status cannot be read, and recovers', async () => {
       const status = await start();
       fetchMock.mockResolvedValue(answer({}, 500));
