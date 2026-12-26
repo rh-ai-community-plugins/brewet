@@ -47,6 +47,7 @@ import {
   whenPathFree,
   withPaths,
 } from '../../../utils/transferPaths';
+import { MovedFolders, removeEmptyFolder } from '../../../utils/movedFolders';
 import {
   Existing,
   findExisting,
@@ -131,6 +132,7 @@ function plainReason(failure: StorageFailure): string | undefined {
   if (code === 'EISDIR') return 'it is a folder, or a link to one';
   if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
   if (code === 'ENOTEMPTY') return 'the folder is not empty';
+  if (name === 'ProtectedPathError') return 'it is, or contains, a storage location';
   return undefined;
 }
 
@@ -164,7 +166,7 @@ function failedLookup(filePath: string, err?: unknown): SizeLookup {
   return { error: `"${filePath}" was not transferred: ${reason}`, code };
 }
 
-const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', 'NotFoundError'];
+const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', 'NotFoundError', 'ProtectedPathError'];
 
 /**
  * Gives every error the name of the file. Local storage errors hold absolute paths: they are only
@@ -188,7 +190,7 @@ function withPlainErrors(executor: TransferExecutor): TransferExecutor {
           `storage error (${failure.code ?? failure.name})`);
       // Only the removal of the source, after the copy, uses these
       const outcome =
-        failure.syscall === 'unlink' || failure.syscall === 'rmdir'
+        failure.syscall === 'unlink' || failure.syscall === 'rmdir' || failure.name === 'ProtectedPathError'
           ? 'was copied, but its source could not be removed'
           : 'was not transferred';
       throw new Error(`"${file.sourcePath}" ${outcome}: ${reason}`);
@@ -231,10 +233,17 @@ function createFileJob(
     : { ...job, size: lookup.size };
 }
 
-class TooManyFiles extends Error {}
-
 /** A transfer that is refused as a whole, with a message for the user */
 class RefusedTransfer extends Error {}
+
+/** Refuses a transfer that gets too big, before all of it is listed. */
+function limitFiles(count: number): void {
+  if (count > MAX_EXPANDED_FILES) {
+    throw new RefusedTransfer(
+      `One transfer can hold up to ${MAX_EXPANDED_FILES.toLocaleString('en-US')} files. Select fewer files or folders.`,
+    );
+  }
+}
 
 /** Lists what is under a prefix in pages, so that what was listed before a failure is not lost. */
 async function* listS3DirectoryRecursive(
@@ -276,15 +285,26 @@ function folderMarker(sourcePath: string, folder: string, destType: string): Tra
   };
 }
 
+/** What a selected folder holds */
+interface ExpandedFolder {
+  files: TransferFileJob[];
+  /** Empty S3 objects that stand for a folder with other content. They are not transferred. */
+  extraMarkers?: string[];
+}
+
+/** @param others - Number of files that the transfer has already */
 async function expandS3Folder(
   bucketName: string,
   prefix: string,
   destination: string,
   destType: string,
-): Promise<TransferFileJob[]> {
+  others: number,
+): Promise<ExpandedFolder> {
   const files: TransferFileJob[] = [];
-  /** Only needed when there is nothing else in the folder */
   const markers: TransferFileJob[] = [];
+  /** Folders that have more than a marker */
+  const used = new Set<string>();
+  const folderOf = (key: string) => key.slice(0, key.lastIndexOf('/'));
 
   try {
     for await (const { key, lookup } of listS3DirectoryRecursive(bucketName, prefix)) {
@@ -296,36 +316,45 @@ async function expandS3Folder(
         markers.push(folderMarker(key, path.posix.dirname(target), destType));
       } else if (isEmpty && !relPath) {
         markers.push(folderMarker(key, destination, destType));
-      } else if (destType === 'local' && key.endsWith('/')) {
-        files.push(
-          isEmpty
-            ? folderMarker(key, target.replace(/\/$/, ''), destType)
-            : createFileJob(key, target, { error: `"${key}" was not transferred: a PVC cannot hold a file with this name` }),
-        );
       } else if (relPath) {
-        files.push(createFileJob(key, target, lookup));
+        if (destType === 'local' && key.endsWith('/')) {
+          files.push(
+            isEmpty
+              ? folderMarker(key, target.replace(/\/$/, ''), destType)
+              : createFileJob(key, target, { error: `"${key}" was not transferred: a PVC cannot hold a file with this name` }),
+          );
+        } else {
+          files.push(createFileJob(key, target, lookup));
+        }
+        for (let folder = folderOf(key); folder.length >= prefix.length - 1 && !used.has(folder); folder = folderOf(folder)) {
+          used.add(folder);
+        }
       }
-      if (files.length + markers.length > MAX_EXPANDED_FILES) {
-        throw new TooManyFiles(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
-      }
+      limitFiles(others + files.length + markers.length);
     }
+    // A folder of S3 exists only as long as there is something in it
+    if (files.length + markers.length === 0) throw Object.assign(new Error('Nothing listed'), { code: 'ENOENT' });
   } catch (err: unknown) {
-    if (err instanceof TooManyFiles) throw err;
-    return [...files, unreadableFolder(prefix, destination, err)];
+    if (err instanceof RefusedTransfer) throw err;
+    return { files: [...files, unreadableFolder(prefix, destination, err)] };
   }
 
-  if (files.length > 0) return files;
-  return markers.length > 0 ? markers : [folderMarker(prefix, destination, destType)];
+  const isExtra = (marker: TransferFileJob) => used.has(folderOf(marker.sourcePath));
+  return {
+    files: [...files, ...markers.filter((marker) => !isExtra(marker))],
+    extraMarkers: markers.filter(isExtra).map((marker) => marker.sourcePath),
+  };
 }
 
+/** @param others - Number of files that the transfer has already */
 async function expandLocalFolder(
   locationId: string,
   folder: string,
   destination: string,
   destType: string,
-): Promise<TransferFileJob[]> {
+  others: number,
+): Promise<ExpandedFolder> {
   const files: TransferFileJob[] = [];
-  const emptyFolders: TransferFileJob[] = [];
 
   async function recurse(current: string, currentDestination: string): Promise<void> {
     let entries;
@@ -335,7 +364,7 @@ async function expandLocalFolder(
       files.push(unreadableFolder(`${current}/`, currentDestination, err));
       return;
     }
-    if (entries.length === 0) emptyFolders.push(folderMarker(`${current}/`, currentDestination, destType));
+    if (entries.length === 0) files.push(folderMarker(`${current}/`, currentDestination, destType));
 
     for (const entry of entries) {
       const child = path.join(current, entry.name);
@@ -344,17 +373,14 @@ async function expandLocalFolder(
       if (entry.isDirectory()) {
         await recurse(child, childDestination);
       } else if (entry.isFile() && !isUploadTempFile(entry.name)) {
-        if (files.length >= MAX_EXPANDED_FILES) {
-          throw new TooManyFiles(`Directory listing exceeded ${MAX_EXPANDED_FILES} files`);
-        }
         files.push(createFileJob(child, childDestination, await lookupLocalSize(locationId, child)));
       }
+      limitFiles(others + files.length);
     }
   }
 
   await recurse(folder, destination);
-  if (files.length > 0) return files;
-  return emptyFolders.length > 0 ? emptyFolders : [folderMarker(`${folder}/`, destination, destType)];
+  return { files: files.length > 0 ? files : [folderMarker(`${folder}/`, destination, destType)] };
 }
 
 /** A folder without a slash at the end; empty for the root. On S3, `//` and `.` are part of the name. */
@@ -407,6 +433,7 @@ async function expandItemsToFiles(
   source: StoragePath,
   destination: StoragePath,
   items: TransferItem[],
+  movedFolders?: MovedFolders,
 ): Promise<TransferFileJob[]> {
   if (items.length > MAX_ITEMS_PER_REQUEST) {
     throw new Error(`Too many items: ${items.length} exceeds limit of ${MAX_ITEMS_PER_REQUEST}`);
@@ -439,15 +466,18 @@ async function expandItemsToFiles(
               itemPath.endsWith('/') ? itemPath : `${itemPath}/`,
               item.path,
               destination.type,
+              files.length,
             )
-          : await expandLocalFolder(source.locationId, folder, item.path, destination.type);
-      for (const file of expanded) files.push(file);
+          : await expandLocalFolder(source.locationId, folder, item.path, destination.type, files.length);
+      for (const file of expanded.files) files.push(file);
+      movedFolders?.add(folder, expanded.files.map((file) => file.sourcePath), expanded.extraMarkers);
     } else {
       const lookup =
         source.type === 's3'
           ? await lookupS3Size(source.locationId, itemPath)
           : await lookupLocalSize(source.locationId, itemPath);
       files.push(createFileJob(itemPath, item.path, lookup));
+      limitFiles(files.length);
     }
   }
 
@@ -731,6 +761,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       if (err) return reply.code(400).send({ error: 'InvalidBucketName', message: err });
     }
 
+    const movedFolders = new MovedFolders(sourceType as 's3' | 'local', sourceLocationId);
     let files: TransferFileJob[];
     try {
       if (body.deleteSource && sourceType === 'local') {
@@ -743,6 +774,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         { type: sourceType as 's3' | 'local', locationId: sourceLocationId, path: sourcePath },
         { type: destType as 's3' | 'local', locationId: destLocationId, path: destPath },
         body.items,
+        movedFolders,
       );
     } catch (err: unknown) {
       if (err instanceof RefusedTransfer) {
@@ -899,6 +931,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         const removedKey = await entryKey(sourceOf(file));
         await removeSource(file, source, signal);
         forgetPath(removedKey);
+        await movedFolders.moved(file.sourcePath, signal);
       }
     };
 
@@ -916,9 +949,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
 
       try {
         if (file.isFolderMarker && sourceType === 'local') {
-          const folder = await validateEntryPath(sourceLocationId, file.sourcePath);
-          start();
-          await fs.rmdir(folder); // Fails if there is something in it by now
+          await removeEmptyFolder(sourceLocationId, file.sourcePath, start);
         } else {
           const outcome = await removeUnchangedSource(sourceOf(file), before, start);
           if (outcome !== 'removed') {

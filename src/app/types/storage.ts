@@ -144,7 +144,6 @@ export interface HuggingFaceImportRequest {
   destinationType: 's3' | 'local';
   bucketName?: string;
   localLocationId?: string;
-  localPath?: string;
   hfToken?: string;
   prefix?: string;
   excludeExtensions?: string[];

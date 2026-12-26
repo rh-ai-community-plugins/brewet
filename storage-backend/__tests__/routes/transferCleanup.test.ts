@@ -405,6 +405,48 @@ describe('Hugging Face import', () => {
     expect((await t.run('s3:source', to === 'two' ? 'local:local-1' : 's3:target', ['m/a.bin'])).status).toBe('completed');
   });
 
+  describe('that stops sending half-way', () => {
+    beforeEach(() => {
+      mode = 'stall';
+      const realSetInterval = global.setInterval;
+      jest.spyOn(global, 'setInterval').mockImplementation(((fn: () => void, ms: number) =>
+        realSetInterval(fn, ms === 10_000 ? 50 : ms)) as never);
+    });
+
+    it.each(DESTINATIONS)('fails, and leaves the earlier file: %s', async (_name, destination, to) => {
+      await t.put(`${to}/m/b.bin`, 'OLD');
+      const started = Date.now();
+      const job = await t.finished(await startImport(destination));
+      expect(Date.now() - started).toBeGreaterThan(250); // Not after the first check without data
+      expect(job).toMatchObject({ status: 'failed', completedFiles: 1, error: 'HuggingFace stopped sending data' });
+      expect(await t.stored()).toEqual({ [`${to}/m/a.bin`]: LARGE, [`${to}/m/b.bin`]: 'OLD' });
+    });
+
+    it('is not blamed for a destination that takes no more data', async () => {
+      mode = 'ok';
+      const { open } = fs;
+      jest.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        const { createWriteStream } = handle;
+        handle.createWriteStream = (options) => {
+          const stream = createWriteStream.call(handle, options);
+          const write = stream._write.bind(stream);
+          let isFirst = true;
+          stream._writev = undefined;
+          stream._write = (...chunk) => {
+            setTimeout(() => write(...chunk), isFirst ? 800 : 0);
+            isFirst = false;
+          };
+          return stream;
+        };
+        return handle;
+      });
+      const job = await t.finished(await startImport(DESTINATIONS[1][1]));
+      expect(job.status).toBe('completed');
+      expect((await t.stored())['two/m/a.bin']).toBe(LARGE);
+    });
+  });
+
   it.each(['silent', 'cutError'] as const)('gives up when there is no complete first answer: %s', async (how) => {
     mode = how;
     const realSetTimeout = global.setTimeout;

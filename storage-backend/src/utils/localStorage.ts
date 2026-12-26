@@ -409,7 +409,7 @@ export async function createDirectory(absolutePath: string): Promise<void> {
 }
 
 /** Refuses a path that is a storage location, or a directory that holds one */
-async function refuseStorageLocation(absolutePath: string): Promise<void> {
+export async function refuseStorageLocation(absolutePath: string): Promise<void> {
   const target = path.resolve(absolutePath);
   for (const location of getLocalStoragePaths()) {
     const root = path.resolve(location);

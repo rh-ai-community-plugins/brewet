@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import HuggingFaceImportModal from '../StorageBrowser/HuggingFaceImportModal';
 import { storageService } from '~/app/services/storageService';
+import { transferEmitter } from '~/app/utils/emitter';
 import type { StorageLocation } from '~/app/types/storage';
 
 jest.mock('~/app/services/storageService');
@@ -452,6 +453,36 @@ describe('HuggingFaceImportModal', () => {
     });
     expect(defaultProps.onClose).toHaveBeenCalled();
 
+    delete (globalThis as Record<string, unknown>).EventSource;
+  });
+
+  it.each(['open', 'closed'])('should import into the folder that is shown, and refresh the list when the modal is %s', async (state) => {
+    mockStorageService.importHuggingFace.mockResolvedValue({
+      jobId: 'job-f', sseUrl: '/api/transfer/progress/job-f', fileCount: 1, modelId: 'owner/model',
+    });
+    const mockES = { addEventListener: jest.fn(), close: jest.fn() };
+    (globalThis as Record<string, unknown>).EventSource = jest.fn(() => mockES);
+    const refresh = jest.fn();
+    transferEmitter.on('transfer:completed', refresh);
+
+    const { unmount } = render(<HuggingFaceImportModal {...defaultProps} location={pvcLocation} currentPath="models/" />);
+    await userEvent.type(screen.getByLabelText('Model ID *'), 'owner/model');
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
+    // The storage backend would put the prefix below a `localPath`
+    expect(mockStorageService.importHuggingFace.mock.calls[0][1]).toMatchObject({ prefix: 'models/owner/model' });
+    expect(mockStorageService.importHuggingFace.mock.calls[0][1]).not.toHaveProperty('localPath');
+
+    if (state === 'closed') unmount();
+    expect(mockES.close).not.toHaveBeenCalled();
+    act(() => {
+      mockES.addEventListener.mock.calls[0][1]({ data: JSON.stringify({ jobId: 'job-f', status: 'completed', files: [] }) });
+    });
+    expect(refresh).toHaveBeenCalledWith({ jobId: 'job-f', destination: 'local:local-0/models' });
+    expect(defaultProps.onComplete).toHaveBeenCalledTimes(state === 'closed' ? 0 : 1);
+    expect(mockES.close).toHaveBeenCalled();
+
+    transferEmitter.off('transfer:completed', refresh);
     delete (globalThis as Record<string, unknown>).EventSource;
   });
 

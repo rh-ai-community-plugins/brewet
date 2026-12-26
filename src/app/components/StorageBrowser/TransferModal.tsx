@@ -28,7 +28,7 @@ import { CloudIcon, FolderIcon, FolderOpenIcon } from '@patternfly/react-icons';
 import { storageService } from '~/app/services/storageService';
 import { formatBytes } from '~/app/utils/format';
 import { transferEmitter } from '~/app/utils/emitter';
-import { buildTransferPath } from '~/app/utils/transferUtils';
+import { buildTransferPath, watchTransfer } from '~/app/utils/transferUtils';
 import type {
   StorageLocation,
   FileInfo,
@@ -132,9 +132,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   const [cleanupState, setCleanupState] = useState<CleanupState>('running');
   const [isCancelling, setIsCancelling] = useState(false);
   const [isStartingTransfer, setIsStartingTransfer] = useState(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
   const mountedRef = useRef(true);
-  const pollIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const destLocation = useMemo(
@@ -161,24 +159,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
     [sourceLocation, currentPath],
   );
 
-  const cleanupEventSource = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
-    if (pollIntervalRef.current) {
-      clearTimeout(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
     return () => {
       mountedRef.current = false;
       abortControllerRef.current?.abort();
-      cleanupEventSource();
     };
-  }, [cleanupEventSource]);
+  }, []);
 
   useEffect(() => {
     if (!destLocation) {
@@ -249,89 +235,39 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const request = buildRequest(resolution);
       if (!request || !destLocation) return;
 
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
       setIsStartingTransfer(true);
       setTransferError(null);
       try {
-        const result = await storageService.initiateTransfer(namespace, request, controller.signal);
-        if (!mountedRef.current) return;
+        const result = await storageService.initiateTransfer(namespace, request);
+        const { jobId: id } = result;
+        const { destination } = request;
+        if (mountedRef.current) setJobId(id);
+        transferEmitter.emit('transfer:started', { jobId: id, destination });
 
-        setJobId(result.jobId);
-        const destination = request.destination;
-        transferEmitter.emit('transfer:started', { jobId: result.jobId, destination });
-
-        const sseUrl = storageService.getTransferSseUrl(namespace, result.sseUrl);
-        const es = new EventSource(sseUrl);
-        eventSourceRef.current = es;
-
-        es.addEventListener('progress', (event) => {
-          try {
-            const data = JSON.parse(event.data) as TransferProgress;
-            if (!mountedRef.current) {
-              es.close();
-              return;
+        // Goes on when the modal is closed, so that the file list is refreshed and a cancel cleaned up
+        watchTransfer(namespace, result, {
+          onProgress: (data) => {
+            if (mountedRef.current) {
+              setTransferError(null);
+              setProgress(data);
             }
-            setProgress(data);
-
-            if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
-              es.close();
-              eventSourceRef.current = null;
-
-              if (data.status === 'completed') {
-                transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
-                onComplete();
-              } else if (data.status === 'cancelled') {
-                cleanUpCancelled(data);
-              } else {
-                transferEmitter.emit('transfer:failed', { jobId: result.jobId });
-              }
+            if (data.status === 'completed') {
+              transferEmitter.emit('transfer:completed', { jobId: id, source: request.source, destination });
+              // onComplete closes the modal, which would hide what was skipped
+              if (mountedRef.current && !data.files.some((f) => f.result === 'skipped')) onComplete();
+            } else if (data.status === 'cancelled') {
+              cleanUpCancelled(data);
+            } else if (data.status === 'failed') {
+              transferEmitter.emit('transfer:failed', { jobId: id });
             }
-          } catch {
-            // ignore parse errors from keep-alive comments
-          }
+          },
+          onConnectionLost: () => {
+            if (mountedRef.current) {
+              setTransferError('Progress connection lost. The transfer continues in the background.');
+            }
+          },
         });
-
-        es.onerror = () => {
-          es.close();
-          eventSourceRef.current = null;
-          if (!mountedRef.current) return;
-          setTransferError('Progress connection lost. The transfer continues in the background.');
-
-          const schedulePoll = () => {
-            const doPoll = async () => {
-              try {
-                const status = await storageService.getTransferProgress(namespace, result.jobId);
-                if (!mountedRef.current) return;
-                setProgress(status);
-                if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-                  pollIntervalRef.current = null;
-                  setTransferError(null);
-                  if (status.status === 'completed') {
-                    transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
-                    onComplete();
-                  } else if (status.status === 'cancelled') {
-                    cleanUpCancelled(status);
-                  } else {
-                    transferEmitter.emit('transfer:failed', { jobId: result.jobId });
-                  }
-                } else {
-                  schedulePoll();
-                }
-              } catch {
-                if (mountedRef.current) {
-                  schedulePoll();
-                }
-              }
-            };
-            pollIntervalRef.current = setTimeout(doPoll, 3000);
-          };
-          schedulePoll();
-        };
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
         if (!mountedRef.current) return;
         setTransferError(err instanceof Error ? err.message : 'Failed to start transfer.');
       } finally {
@@ -834,10 +770,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
         )}
         <Button
           variant={isFinished || transferError ? 'primary' : 'link'}
-          onClick={() => {
-            cleanupEventSource();
-            onClose();
-          }}
+          onClick={onClose}
         >
           {isFinished || transferError ? 'Close' : 'Close (Transfer continues in background)'}
         </Button>
@@ -854,10 +787,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   return (
     <Modal
       isOpen
-      onClose={() => {
-        cleanupEventSource();
-        onClose();
-      }}
+      onClose={onClose}
       aria-label="Transfer files"
       variant="medium"
     >

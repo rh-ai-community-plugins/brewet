@@ -257,6 +257,8 @@ A summary of the source files is shown at the top. Select a destination location
 
 Toggle **Remove source files after transfer (move)** to control whether the source files are deleted after a successful transfer. This is checked by default (move semantics). Uncheck it to copy instead.
 
+Moving a folder also removes the source folders that are empty afterwards. A folder stays if it holds something that was not moved, or that was added meanwhile. Empty subfolders are transferred too; in S3, an empty object named `.s3keep` stands for an empty folder. One transfer can hold up to 100,000 files.
+
 Symbolic links on a PVC are transferred as follows:
 
 - A selected link to a file is copied as a normal file with the content it points to. A move then removes only the link.
@@ -276,7 +278,7 @@ This step only appears if any of the selected files already exist at the destina
 
 With **Skip** and **Rename**, a file is not transferred if Brewet still cannot check whether it exists at the destination.
 
-If this step does not appear, nothing is replaced: a file that appears at the destination after the check is skipped, and listed at the end.
+If this step does not appear, nothing is replaced: a file that appears at the destination after the check is skipped. The window then stays open at the end and lists it.
 
 A folder cannot be moved or copied into itself or one of its subfolders.
 
@@ -288,7 +290,7 @@ A progress bar shows the number of files transferred and total bytes. The curren
 
 If somebody changes a file while it is being moved, its source is kept, and the file is listed as copied but changed meanwhile. The copy may hold either version. If the S3 service sends no ETags, Brewet compares size and date instead, and does not notice a change that keeps the size and happens within the same second.
 
-Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer ends while the modal is open, the Storage Browser file listing refreshes automatically.
+Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer ends, the Storage Browser file listing refreshes automatically, also if you have closed the modal but not the page.
 
 When you cancel a move, files that were already moved stay at the destination, because their source is gone. This transfer does not remove the other files from the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
 

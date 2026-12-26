@@ -311,6 +311,12 @@ export async function removeUnchangedSource(
   return 'removed';
 }
 
+/** Deletes an object unless it has content. */
+export async function removeEmptyObject(place: StoragePath): Promise<void> {
+  const found = await findFile(place);
+  if (found?.size === 0) await deleteUnchangedObject(place, found);
+}
+
 /** @returns false if the object is no longer the one that was found */
 async function deleteUnchangedObject(place: StoragePath, found: StoredFile): Promise<boolean> {
   if (found.version !== undefined) {

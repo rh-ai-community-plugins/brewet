@@ -31,10 +31,8 @@ afterEach(() => jest.restoreAllMocks());
 /** Replaces a file by one of the same size. On a PVC the time of the last change stays the same too. */
 async function change(place: string): Promise<void> {
   if (!/^(one|two)\//.test(place)) return t.put(place, 'NEW');
-  const file = path.join(mockRoot, place);
-  const { atime, mtime } = await fs.stat(file);
-  await fs.writeFile(file, 'NEW');
-  await fs.utimes(file, atime, mtime);
+  await fs.writeFile(path.join(mockRoot, place), 'NEW');
+  await fs.utimes(path.join(mockRoot, place), 1000, 1000);
 }
 
 describe('a source that changes during a move', () => {
@@ -49,6 +47,7 @@ describe('a source that changes during a move', () => {
     const from = source.startsWith('s3') ? 'source/a.txt' : 'one/a.txt';
     const to = destination.startsWith('s3') ? 'target/a.txt' : 'two/a.txt';
     await t.put(from, 'OLD');
+    if (from.startsWith('one')) await fs.utimes(path.join(mockRoot, from), 1000, 1000);
     if (operation) {
       s3.faults[operation] = { before: () => change(from) };
     } else {
@@ -101,16 +100,19 @@ describe('an S3 service without ETags', () => {
     expect(await t.stored()).toEqual({ 'target/a.txt': 'OLD' });
   });
 
-  it('keeps a source of the same size that was written later', async () => {
+  it.each([
+    ['of the same size, written later', 'NEW', 1],
+    ['of another size, written in the same second', 'LONGER', 0],
+  ])('keeps a changed source %s', async (_name, content, time) => {
     await t.put('source/a.txt', 'OLD');
     s3.faults['copy target/a.txt'] = {
       before: async () => {
-        await change('source/a.txt');
-        s3.times.set('source/a.txt', 1);
+        await t.put('source/a.txt', content);
+        s3.times.set('source/a.txt', time);
       },
     };
     expect((await t.run('s3:source', 's3:target', ['a.txt'], move)).error).toContain('the source changed meanwhile');
-    expect((await t.stored())['source/a.txt']).toBe('NEW');
+    expect((await t.stored())['source/a.txt']).toBe(content);
   });
 
   it('keeps every object in a cleanup, because it may be of somebody else', async () => {
@@ -128,7 +130,8 @@ it('does not clean up a file that another transfer has moved to where the copy w
   const first = await t.start('s3:source', 's3:target', ['a.txt', 'missing.txt']);
   await t.finished(first);
   await t.run('s3:target', 's3:elsewhere', ['a.txt'], move);
-  await t.run('s3:elsewhere', 's3:target', ['a.txt'], move);
+  // Fails in part, so that this transfer can be cleaned up too, and its copy stays noted
+  await t.run('s3:elsewhere', 's3:target', ['a.txt', 'missing.txt'], move);
   s3.objects.delete('source/a.txt');
   expect(await t.cleanup(first)).toMatchObject({ cleaned: 0, remaining: 1 });
   expect(await t.stored()).toEqual({ 'target/a.txt': 'A' });
@@ -163,6 +166,11 @@ describe('writeDestination', () => {
     'does not replace a file of the same job that has another name: %s',
     async (_name, isAtOnce) => {
       const shared = options();
+      const { link } = fs;
+      jest.spyOn(fs, 'link').mockImplementation(async (...args) => {
+        await link(...args);
+        await new Promise((resolve) => setTimeout(resolve, 50)); // The other file may look at it now
+      });
       const write = (name: string) =>
         writeDestination(newFile(name), place, `key of ${name}`, new AbortController().signal, shared, content(name));
       const first = write('a.txt');

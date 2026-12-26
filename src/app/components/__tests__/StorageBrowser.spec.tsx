@@ -782,6 +782,19 @@ describe('StorageBrowser', () => {
       expect(screen.queryByText(/items? selected/)).not.toBeInTheDocument();
     });
 
+    it.each([
+      ['its source', { source: 's3:my-bucket/dir', destination: 's3:other' }, true],
+      ['its destination', { source: 's3:other', destination: 's3:my-bucket' }, true],
+      ['something else', { source: 's3:my-bucket-2', destination: 's3:other' }, false],
+    ])('should refresh the list after a transfer when it shows %s', async (_name, paths, isRefreshed) => {
+      setupMocks({ locationId: 'my-bucket' });
+      render(<StorageBrowser />);
+      await screen.findByText('readme.txt');
+      mockStorageService.listFiles.mockClear();
+      act(() => transferEmitter.emit('transfer:completed', { jobId: 'j', ...paths }));
+      expect(mockStorageService.listFiles).toHaveBeenCalledTimes(isRefreshed ? 1 : 0);
+    });
+
     it('should pass all selected files to TransferModal even when search hides some', async () => {
       // Regression test for issue #138: selectedFiles were filtered through sortedFiles
       // (search-filtered view) so hidden files were silently excluded from the transfer payload.

@@ -52,6 +52,9 @@ const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
 const MAX_CONTAINS_SCAN_PAGES = 5;
 const HF_ANSWER_TIMEOUT_MS = 60_000;
+/** A download without new data for this many checks in a row, about a minute, has failed */
+const HF_SILENT_CHECKS = 6;
+const HF_SILENCE_CHECK_MS = 10_000;
 
 interface FilterMeta {
   q?: string;
@@ -770,6 +773,20 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       return () => clearTimeout(timer);
     };
 
+    /** Ends a download that receives no more data. Waiting for a slow destination does not count. */
+    const limitSilence = (response: http.IncomingMessage): void => {
+      const { socket } = response;
+      let received = 0;
+      let silentChecks = 0;
+      const timer = setInterval(() => {
+        const isWaiting = socket.bytesRead === received && response.readableLength === 0;
+        received = socket.bytesRead;
+        silentChecks = isWaiting ? silentChecks + 1 : 0;
+        if (silentChecks >= HF_SILENT_CHECKS) response.destroy(new Error('HuggingFace stopped sending data'));
+      }, HF_SILENCE_CHECK_MS).unref();
+      response.once('close', () => clearInterval(timer));
+    };
+
     const fetchJSON = (url: string, includeAuth = true, redirectCount = 0): Promise<any> =>
       new Promise((resolve, reject) => {
         if (redirectCount > 10) {
@@ -850,6 +867,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
             return;
           }
           answered();
+          limitSilence(res);
           const contentLength = parseInt(res.headers['content-length'] || '0', 10);
           resolve({ stream: res as unknown as Readable, contentLength });
         }, includeAuth);

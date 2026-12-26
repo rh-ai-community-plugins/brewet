@@ -219,10 +219,10 @@ export function useFileList({
   }, [searchText, searchMode]);
 
   useEffect(() => {
-    const handler = ({ destination }: { destination: string }) => {
+    const handler = ({ source, destination }: { source?: string; destination: string }) => {
       if (!selectedLocation) return;
-      const currentDest = buildTransferPath(selectedLocation, '');
-      if (destination === currentDest || destination.startsWith(`${currentDest}/`)) {
+      const current = buildTransferPath(selectedLocation, '');
+      if ([source, destination].some((p) => p === current || p?.startsWith(`${current}/`))) {
         loadFilesRef.current?.();
       }
     };

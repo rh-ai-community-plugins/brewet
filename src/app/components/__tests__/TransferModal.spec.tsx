@@ -666,6 +666,54 @@ describe('TransferModal', () => {
         const done = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' as const };
         await end({ status: 'completed', completedFiles: 3, failedFiles: 0, files: [done, done, { ...done, result: 'skipped' }] });
         expect(screen.getByText(/2 files transferred successfully/)).toHaveTextContent('1 file skipped');
+        // Stays open, so that this can be read
+        expect(defaultProps.onComplete).not.toHaveBeenCalled();
+        expect(transferEmitter.emit).toHaveBeenCalledWith('transfer:completed', expect.objectContaining({ jobId: 'job-e' }));
+      });
+    });
+
+    describe('when the modal is closed before the end', () => {
+      async function startAndClose() {
+        mockService.checkConflicts.mockResolvedValue({ conflicts: [], nonConflicting: [] });
+        mockService.initiateTransfer.mockResolvedValue({
+          jobId: 'job-c', sseUrl: '/api/transfer/progress/job-c', fileCount: 1, totalSize: 1,
+        });
+        mockService.cleanupTransfer.mockResolvedValue({ cleaned: 1, errors: 0, remaining: 0, jobId: 'job-c' });
+        const mockES = setupEventSourceMock();
+        const { unmount } = render(<TransferModal {...defaultProps} />);
+        await userEvent.click(screen.getByText('Select destination...'));
+        await userEvent.click(screen.getByText('dest-bucket'));
+        await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+        await userEvent.click(await screen.findByRole('button', { name: /Close \(Transfer continues/ }));
+        unmount();
+        expect(mockES.close).not.toHaveBeenCalled();
+        return mockES;
+      }
+      const progress = (status: string) => ({ jobId: 'job-c', status, files: [], cleanupKeepsMovedFiles: true });
+
+      it.each(['stream', 'polling'])('should still announce the end, but not complete the modal: %s', async (how) => {
+        const mockES = await startAndClose();
+        if (how === 'stream') {
+          mockES.addEventListener.mock.calls[0][1]({ data: JSON.stringify(progress('completed')) });
+        } else {
+          jest.useFakeTimers();
+          mockService.getTransferProgress.mockRejectedValueOnce(new Error('offline'));
+          mockService.getTransferProgress.mockResolvedValue(progress('completed') as unknown as TransferProgress);
+          mockES.onerror!(new Event('error'));
+          await act(() => jest.advanceTimersByTimeAsync(20_000));
+          expect(mockService.getTransferProgress).toHaveBeenCalledTimes(2);
+        }
+        expect(jest.mocked(transferEmitter.emit).mock.calls.filter(([event]) => event === 'transfer:completed')).toEqual([
+          ['transfer:completed', { jobId: 'job-c', source: 's3:source-bucket', destination: 's3:dest-bucket' }],
+        ]);
+        expect(defaultProps.onComplete).not.toHaveBeenCalled();
+      });
+
+      it('should still clean up after a cancel', async () => {
+        const mockES = await startAndClose();
+        mockES.addEventListener.mock.calls[0][1]({ data: JSON.stringify(progress('cancelled')) });
+        await waitFor(() => expect(transferEmitter.emit).toHaveBeenCalledWith('transfer:cancelled', { jobId: 'job-c' }));
+        expect(mockService.cleanupTransfer).toHaveBeenCalledWith('test-ns', 'job-c');
       });
     });
 

@@ -377,6 +377,7 @@ describe('move of empty files and folders', () => {
   });
 
   it('writes a marker for an empty S3 folder', async () => {
+    put('source-bucket/empty-dir/', '');
     const progress = await move(['empty-dir'], { type: 'directory' });
 
     expect([...objects]).toEqual([['dest-bucket/out/empty-dir/.s3keep', { content: '' }]]);

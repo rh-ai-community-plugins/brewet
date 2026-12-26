@@ -1,6 +1,7 @@
 type TransferEventMap = {
   'transfer:started': { jobId: string; destination: string };
-  'transfer:completed': { jobId: string; destination: string };
+  /** `source` only for a transfer, which may have moved files away from there */
+  'transfer:completed': { jobId: string; source?: string; destination: string };
   'transfer:cancelled': { jobId: string };
   'transfer:failed': { jobId: string };
 };

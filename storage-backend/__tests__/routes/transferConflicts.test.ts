@@ -102,7 +102,6 @@ describe('files with the name of a folder marker', () => {
     const job = await t.run('s3:source', 'local:local-1', ['d/', 'single.s3keep'], { deleteSource: true });
     expect(job).toMatchObject({ status: 'completed', completedFiles: 4 });
     expect(await t.stored()).toEqual({
-      'source/d/.s3keep': '',
       'two/d/notes.s3keep': 'notes',
       'two/d/empty.s3keep': '',
       'two/d/sub/.s3keep': 'not a marker',
