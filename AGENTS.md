@@ -116,7 +116,7 @@ Shared singletons (react, react-dom, react-router-dom, @patternfly/react-core, @
 
 ### Storage Backend (ODH-TEC Heritage)
 
-The storage backend in `storage-backend/` is a Fastify 4 server ported from [ODH-TEC](https://github.com/rh-aiservices-bu/odh-tec). Key subsystems:
+The storage backend in `storage-backend/` is a Fastify 5 server ported from [ODH-TEC](https://github.com/rh-aiservices-bu/odh-tec). Key subsystems:
 
 - **S3 operations**: AWS SDK v3 with connection pooling, retry config, proxy support (`utils/proxy.ts` decides which hosts are reached directly), MD5 checksum middleware. Routes under `/api/buckets` and `/api/objects`.
 - **Local/PVC operations**: Node.js `fs` with 11 security checks (path traversal prevention, null bytes, symlinks, etc.). Routes under `/api/local`.

@@ -70,7 +70,7 @@ export function k8sRequest<T = unknown>(token: string, path: string): Promise<T>
         if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
           try {
             resolve(JSON.parse(data));
-          } catch (err) {
+          } catch {
             reject(new Error('Failed to parse response JSON'));
           }
         } else {

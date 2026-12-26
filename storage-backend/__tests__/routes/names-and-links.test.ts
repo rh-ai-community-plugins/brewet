@@ -105,7 +105,7 @@ async function write(name: string, content: string, base = root): Promise<void> 
 
 beforeAll(async () => {
   updateS3Config('test', 'test', 'us-east-1', await s3.start(), '');
-  app = Fastify({ maxParamLength: 2048 });
+  app = Fastify({ routerOptions: { maxParamLength: 2048 } });
   await app.register(multipart);
   await app.register(objectsRoutes, { prefix: '/objects' });
   await app.register(localRoutes, { prefix: '/local' });

@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **No Proxy** field in Settings and in the setup wizard, for the hosts to reach without the proxy. It is saved as `NO_PROXY` in the `brewet-storage-backend-settings` Secret; Secrets without it keep working ([#217](https://github.com/rh-ai-community-plugins/brewet/issues/217))
 
+### Changed
+
+- Dependencies were updated, with their security fixes ([#220](https://github.com/rh-ai-community-plugins/brewet/issues/220)). The storage backend now uses Fastify 5. For clients that call its API directly:
+  - A `DELETE` request that announces `Content-Type: application/json` must have a body, and one with a body must have a supported content type. Otherwise the answer is 400 or 415
+  - The messages for invalid JSON and unsupported content types are shorter. Invalid JSON has the code `FST_ERR_CTP_INVALID_JSON_BODY`
+  - A name of more than 2048 characters in the address, as sent (encoded), is answered with 414 instead of 404. Paths on PVCs are not limited by this
+  - An upload whose end is missing, without a closing boundary, is refused with 400. It was stored, although it may have been cut short
+- Development needs Node.js 22.15 or newer ([#220](https://github.com/rh-ai-community-plugins/brewet/issues/220))
+- Dependabot proposes updates every week ([#220](https://github.com/rh-ai-community-plugins/brewet/issues/220))
+
 ### Fixed
 
 - Saving **Edit Brewet configuration** no longer loses values ([#228](https://github.com/rh-ai-community-plugins/brewet/issues/228)):

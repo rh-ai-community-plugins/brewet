@@ -4,6 +4,7 @@ import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import { initializeApp } from './app';
 import { getCorsConfig } from './config/cors';
+import { RequestLogController } from './config/logging';
 import { getLocalStoragePaths, hasEphemeralDefaultPath, DEFAULT_EPHEMERAL_PATH } from './utils/config';
 import { getStorageLocations } from './utils/localStorage';
 
@@ -45,9 +46,9 @@ const app = fastify({
       },
     }),
   },
-  disableRequestLogging: true,
+  logController: new RequestLogController(),
   pluginTimeout: 10000,
-  maxParamLength: 2048,
+  routerOptions: { maxParamLength: 2048 },
 });
 
 app.addHook('onRequest', (request, _reply, done) => {
