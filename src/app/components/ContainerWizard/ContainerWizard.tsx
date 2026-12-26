@@ -15,7 +15,7 @@ import {
   WizardStep,
 } from '@patternfly/react-core';
 import { CheckCircleIcon, ExclamationCircleIcon } from '@patternfly/react-icons';
-import { useBrewetContext } from '~/app/context/BrewetContext';
+import { useBrewetContext, ContainerInfo } from '~/app/context/BrewetContext';
 import { useDataConnections } from '~/app/hooks/useDataConnections';
 import { usePVCs } from '~/app/hooks/usePVCs';
 import { useBrewetContainer } from '~/app/hooks/useBrewetContainer';
@@ -56,11 +56,18 @@ interface ContainerWizardProps {
 /** Starts again when the project changes, so that no value of one project is saved in another */
 export const ContainerWizard: React.FC<ContainerWizardProps> = (props) => {
   const { selectedProject } = useBrewetContext();
-  return <WizardForProject key={selectedProject} {...props} />;
+  const { onClose } = props;
+  const [doneProject, setDoneProject] = useState<string | null>(null);
+  // With nothing left to edit, no form of the next project is opened
+  const isOver = doneProject !== null && doneProject !== selectedProject;
+  useEffect(() => { if (isOver) onClose(); }, [isOver, onClose]);
+  if (isOver) return null;
+  return <WizardForProject key={selectedProject} {...props} onDone={setDoneProject} />;
 };
 
-const WizardForProject: React.FC<ContainerWizardProps> = ({
+const WizardForProject: React.FC<ContainerWizardProps & { onDone: (project: string | null) => void }> = ({
   onClose,
+  onDone,
   isEditMode = false,
 }) => {
   const { selectedProject, containerInfo, containerStatus, refreshContainerStatus } = useBrewetContext();
@@ -85,6 +92,11 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   const [unlistedPvcs, setUnlistedPvcs] = useState<PersistentVolumeClaim[]>([]);
   const [edited, setEdited] = useState<ContainerUpdate['edited']>({});
   const [isSaving, setIsSaving] = useState(false);
+  // Not null again when the status cannot be read any more
+  const [lastInfo, setLastInfo] = useState<ContainerInfo | null>(containerInfo);
+  if (containerInfo && containerInfo !== lastInfo) setLastInfo(containerInfo);
+
+  useEffect(() => { if (isDeploying) onDone(selectedProject); }, [isDeploying, onDone, selectedProject]);
 
   const dataConnectionNames = useMemo(() => dataConnections.map((dc) => dc.metadata.name), [dataConnections]);
 
@@ -165,16 +177,19 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   ];
 
   const update: ContainerUpdate = { dataConnection: selectedDc, pvcMounts, settings, edited, dataConnectionNames };
-  const deployment = containerInfo?.deployment;
+  const deployment = lastInfo?.deployment;
   let updated: Deployment | undefined;
-  if (isEditMode && isLoaded && deployment?.spec.replicas) {
+  if (isEditMode && isLoaded && deployment) {
     try {
       updated = updateDeployment(deployment, update, missingSecrets);
     } catch {
       // Told when saving
     }
   }
-  const willRestart = Boolean(deployment && updated && startsNewPod(deployment, updated));
+  const isStopped = deployment?.spec.replicas === 0;
+  const willRestart = Boolean(deployment && updated && !isStopped && startsNewPod(deployment, updated));
+  const isPaused = Boolean(deployment && updated?.spec.paused
+    && startsNewPod(deployment, { ...updated, spec: { ...updated.spec, paused: false } }));
 
   const canSave = problems.length === 0 && !isActioning && !isSaving && isLoaded;
 
@@ -202,7 +217,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
           return;
         }
         const restarted = results.find((r) => r.newPod);
-        if (restarted && deployment?.spec.replicas) {
+        if (restarted && !restarted.isStopped) {
           setCreateResults(results);
           setIsDeploying(true);
           return;
@@ -233,7 +248,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
 
     setCreateResults(results);
     setIsDeploying(true);
-  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, edited, dataConnectionNames, deployment, createContainer, updateContainer, onClose]);
+  }, [selectedProject, canSave, selectedDc, pvcMounts, settings, isEditMode, edited, dataConnectionNames, createContainer, updateContainer, onClose]);
 
   const handleClose = useCallback(() => {
     if (isSaving) return;
@@ -247,9 +262,12 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
   if (isDeploying) {
     // The status shown until it is read again is that of the Deployment before it was saved
     const generation = createResults.find((r) => r.generation)?.generation ?? 0;
-    const isCurrent = !deployment || (deployment.metadata.generation ?? 0) >= generation;
+    const isCurrent = !containerInfo || (deployment?.metadata.generation ?? 0) >= generation;
     const isRunning = isCurrent && containerStatus === 'running';
     const isError = isCurrent && containerStatus === 'error';
+    // Without an earlier one, the Deployment that was just created was not looked for yet
+    const isGone = containerStatus === 'none' && lastInfo !== null;
+    const isStoppedNow = isCurrent && containerStatus === 'stopped';
     const title = isEditMode ? 'Configuration saved' : 'Deploying Brewet';
 
     return (
@@ -284,7 +302,12 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
             </StackItem>
             <StackItem>
               <Content component="h4">Brewet status</Content>
-              {!isRunning && !isError && (
+              {(isGone || isStoppedNow) && (
+                <Content component="p">
+                  {isGone ? 'Brewet was deleted from this project in the meantime.' : 'Brewet was stopped in the meantime.'}
+                </Content>
+              )}
+              {!isRunning && !isError && !isGone && !isStoppedNow && (
                 <Content component="p">
                   <Spinner size="md" /> Brewet is starting…
                 </Content>
@@ -344,7 +367,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
               error={dcError}
               selectedConnection={selectedDc}
               onSelect={handleDcSelect}
-              otherSecrets={isEditMode ? findOtherSecrets(containerInfo?.envFrom, dataConnectionNames) : []}
+              otherSecrets={isEditMode ? findOtherSecrets(lastInfo?.envFrom, dataConnectionNames) : []}
               missingSecrets={missingSecrets}
             />
           </WizardStep>
@@ -389,6 +412,7 @@ const WizardForProject: React.FC<ContainerWizardProps> = ({
                 createError={createError}
                 problems={problems}
                 willRestart={willRestart}
+                isPaused={isPaused}
                 mayWait={Boolean(updated && mayWaitForPvc(updated))}
               />
             ) : <Spinner aria-label="Loading configuration" />}

@@ -58,6 +58,8 @@ export interface CreateResourceResult {
   existed?: boolean;
   /** The saved settings are read by a new pod, so a running one does not need them */
   newPod?: boolean;
+  /** The saved Deployment has no pods, until it is started */
+  isStopped?: boolean;
   /** Of the saved Deployment, to tell it from the one read before */
   generation?: number;
   /** No clear answer came, so that it may have been written all the same */

@@ -30,6 +30,9 @@ async function fetchBffNamespace(): Promise<string> {
   return data.bffNamespace;
 }
 
+/** How many pods to start again, if there was more than one */
+const REPLICAS_ANNOTATION = 'brewet/replicas-before-stop';
+
 /** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
 async function saveContainer(project: string, update: ContainerUpdate): Promise<CreateResourceResult[]> {
   const ns = encodeURIComponent(project);
@@ -57,7 +60,13 @@ async function saveContainer(project: string, update: ContainerUpdate): Promise<
 
     resource = 'Deployment';
     const { before, after, saved } = await replaceResource<Deployment>(deployUrl, change);
-    results.push({ resource, success: true, newPod: startsNewPod(before, after), generation: saved.metadata.generation });
+    results.push({
+      resource,
+      success: true,
+      newPod: startsNewPod(before, after),
+      isStopped: after.spec.replicas === 0,
+      generation: saved.metadata.generation,
+    });
   } catch (err: unknown) {
     console.error('Update operation failed:', err);
     results.push({
@@ -96,7 +105,7 @@ export function useBrewetContainer() {
   }, [refreshContainerStatus]);
 
   const scaleReplicas = useCallback(
-    async (replicas: number) => {
+    async (replicas: number, isMoreThanOneNoted = false) => {
       if (!selectedProject) return;
 
       controllerRef.current?.abort();
@@ -105,9 +114,23 @@ export function useBrewetContainer() {
       setIsActioning(true);
 
       try {
-        await writeResource(
+        const url = `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}`;
+        if (isMoreThanOneNoted) {
+          await replaceResource<Deployment>(url, (current) => ({
+            ...current,
+            metadata: {
+              ...current.metadata,
+              annotations: {
+                ...current.metadata.annotations,
+                // Not if someone else has stopped it already
+                ...(current.spec.replicas && { [REPLICAS_ANNOTATION]: String(current.spec.replicas) }),
+              },
+            },
+            spec: { ...current.spec, replicas },
+          }), controller.signal);
+        } else await writeResource(
           'PUT',
-          `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}/scale`,
+          `${url}/scale`,
           {
             apiVersion: 'autoscaling/v1',
             kind: 'Scale',
@@ -128,8 +151,14 @@ export function useBrewetContainer() {
     [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
   );
 
-  const startContainer = useCallback(() => scaleReplicas(1), [scaleReplicas]);
-  const stopContainer = useCallback(() => scaleReplicas(0), [scaleReplicas]);
+  const notedReplicas = containerInfo?.deployment?.metadata.annotations?.[REPLICAS_ANNOTATION];
+  const startContainer = useCallback(
+    () => scaleReplicas(Math.max(1, parseInt(notedReplicas ?? '', 10) || 1)),
+    [scaleReplicas, notedReplicas],
+  );
+  // Also if a number was noted before, which may no longer be right
+  const isNoteNeeded = (containerInfo?.replicas ?? 0) > 1 || notedReplicas !== undefined;
+  const stopContainer = useCallback(() => scaleReplicas(0, isNoteNeeded), [scaleReplicas, isNoteNeeded]);
 
   const deleteContainer = useCallback(async (): Promise<boolean> => {
     if (!selectedProject) return false;

@@ -1,6 +1,7 @@
 import { renderHook, act, waitFor } from '@testing-library/react';
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
+import { addProject, FakeCluster, paths } from '../../__tests__/fakeCluster';
 import { BrewetProvider } from '../../context/BrewetContext';
 import { useBrewetContainer } from '../useBrewetContainer';
 import { useProjects } from '../useProjects';
@@ -107,6 +108,38 @@ describe('useBrewetContainer', () => {
 
     const body = JSON.parse(scaleCalls[0][1].body);
     expect(body.spec.replicas).toBe(0);
+  });
+
+  it('should start as many pods as there were before the stop', async () => {
+    const cluster = new FakeCluster();
+    addProject(cluster, 'one');
+    global.fetch = cluster.fetch as unknown as typeof fetch;
+    localStorage.setItem('brewet.selected-project', 'one');
+    const { deployment: path } = paths('one');
+    const scaleByHand = (replicas: number) => {
+      const deployment = cluster.get(path);
+      deployment.spec.replicas = replicas;
+      deployment.status = { observedGeneration: deployment.metadata.generation, replicas, updatedReplicas: replicas, readyReplicas: replicas };
+      cluster.add(path, deployment);
+    };
+    const { result } = renderHook(() => useBrewetContainer(), { wrapper });
+    const stopAndStart = async (replicas: number) => {
+      scaleByHand(replicas);
+      await act(async () => result.current.refreshContainerStatus());
+      expect(result.current.containerInfo?.replicas).toBe(replicas);
+      const before = cluster.get(path);
+      await act(async () => result.current.stopContainer());
+      expect(cluster.get(path).spec).toEqual({ ...before.spec, replicas: 0 });
+      await act(async () => result.current.refreshContainerStatus());
+      await act(async () => result.current.startContainer());
+      expect(cluster.get(path).spec).toEqual(before.spec);
+      expect(cluster.get(path).metadata.annotations).toMatchObject({ note: 'keep' });
+    };
+    await stopAndStart(1);
+    await stopAndStart(2);
+    // The number noted before is not used again
+    await stopAndStart(1);
+    await stopAndStart(3);
   });
 
   it('should delete all four resources including settings secret', async () => {

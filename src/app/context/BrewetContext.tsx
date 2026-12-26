@@ -42,6 +42,8 @@ export interface BrewetContextValue {
 const STORAGE_KEY = 'brewet.selected-project';
 const START_POLL_MS = 5000;
 const ERROR_POLL_MS = 30_000;
+/** A read without an answer for so long has failed */
+const READ_TIMEOUT_MS = 60_000;
 /** 11 minutes: Kubernetes itself reports a start that does not end after 10 */
 const MAX_START_POLLS = 132;
 /** Reads that may fail in a row while Brewet starts */
@@ -108,6 +110,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [isActioning, setIsActioning] = useState(false);
   const isStartingRef = useRef(false);
   isStartingRef.current = containerStatus === 'starting';
+  /** Of the read that is pending */
   const abortControllerRef = useRef<AbortController | null>(null);
   // Of the version of the Deployment that is starting
   const startRef = useRef({ version: '', polls: 0 });
@@ -131,6 +134,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (selectedProjectRef.current !== selectedProject) return;
 
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
 
     if (!selectedProject) {
       setReadProject(null);
@@ -141,6 +145,7 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const timer = setTimeout(() => controller.abort(new DOMException('No answer', 'TimeoutError')), READ_TIMEOUT_MS);
 
     fetch(
       `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/brewet-storage-backend`,
@@ -216,6 +221,10 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setReadProject(selectedProject);
         setContainerStatus('error');
         setContainerInfo(null);
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (abortControllerRef.current === controller) abortControllerRef.current = null;
       });
   }, [selectedProject]);
 
@@ -230,7 +239,8 @@ export const BrewetProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const isStarting = containerStatus === 'starting';
     const intervalId = setInterval(() => {
       if (isStarting) startRef.current.polls += 1;
-      refreshContainerStatus();
+      // On a slow cluster, a new read would cancel the one before, and none would ever end
+      if (!abortControllerRef.current) refreshContainerStatus();
     }, isStarting ? START_POLL_MS : ERROR_POLL_MS);
     return () => clearInterval(intervalId);
   }, [containerStatus, refreshContainerStatus]);
