@@ -95,6 +95,20 @@ describe('TransferQueue', () => {
     });
   });
 
+  it('summarizes the errors: five reasons, and how many files have others', async () => {
+    const files = makeFiles(9);
+    const reasonOf = (i: number) => Math.max(0, i - 2); // The first three are the same
+    const jobId = queue.queueJob('cross-storage', files, async (file) => {
+      throw new Error(`"${file.sourcePath}" failed: ${reasonOf(files.indexOf(file))}`);
+    }, makeDestination());
+    while (queue.getProgress(jobId)?.status !== 'failed') await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(queue.getProgress(jobId)?.error).toBe(
+      '"source/file-0.txt" failed: 0 (and 2 more files); "source/file-3.txt" failed: 1; "source/file-4.txt" failed: 2; ' +
+        '"source/file-5.txt" failed: 3; "source/file-6.txt" failed: 4; and 2 more files',
+    );
+  });
+
   describe('cancelJob', () => {
     it('cancels a running job', async () => {
       const files = makeFiles(5);

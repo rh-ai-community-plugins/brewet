@@ -75,7 +75,7 @@ function installFakeS3(): void {
     const error = headErrors.get(id);
     if (error) throw error;
     const object = find(id);
-    const response = { ContentLength: sizeOf(id, object), ETag: object.etag };
+    const response = { ContentLength: sizeOf(id, object), ETag: object.etag, LastModified: new Date(0) };
     afterHead(id);
     return response;
   });
@@ -105,8 +105,8 @@ function installFakeS3(): void {
     return { CopyPartResult: { ETag: '"part"' } };
   });
   s3Mock.on(CompleteMultipartUploadCommand).callsFake(({ Bucket, Key }) => {
-    put(`${Bucket}/${Key}`, 'assembled');
-    return {};
+    put(`${Bucket}/${Key}`, 'assembled', { etag: '"assembled-2"' });
+    return { ETag: '"assembled-2"' };
   });
   s3Mock.on(AbortMultipartUploadCommand).resolves({});
 }
@@ -377,6 +377,7 @@ describe('move of empty files and folders', () => {
   });
 
   it('writes a marker for an empty S3 folder', async () => {
+    put('source-bucket/empty-dir/', '');
     const progress = await move(['empty-dir'], { type: 'directory' });
 
     expect([...objects]).toEqual([['dest-bucket/out/empty-dir/.s3keep', { content: '' }]]);
@@ -456,6 +457,14 @@ describe('move of an object that changes after its size was read', () => {
     };
 
     expect((await move(['huge.bin'])).status).toBe('completed');
+  });
+
+  it('can clean up a large copy when another file fails', async () => {
+    put('source-bucket/huge.bin', 'old', { size: SIX_GB, etag: '"1"' });
+    const { jobId } = await move(['huge.bin', 'missing.txt'], { deleteSource: false });
+    const cleanup = await app.inject({ method: 'POST', url: `/api/transfer/${jobId}/cleanup` });
+    expect(cleanup.json()).toMatchObject({ cleaned: 1, remaining: 0 });
+    expect([...objects.keys()]).toEqual(['source-bucket/huge.bin']);
   });
 
   it('still moves an unchanged object above 5 GB', async () => {

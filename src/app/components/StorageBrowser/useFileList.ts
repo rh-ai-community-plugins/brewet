@@ -218,10 +218,10 @@ export function useFileList({
   }, [searchText, searchMode]);
 
   useEffect(() => {
-    const handler = ({ destination }: { destination: string }) => {
+    const handler = ({ source, destination }: { source?: string; destination: string }) => {
       if (!selectedLocation) return;
-      const currentDest = buildTransferPath(selectedLocation, '');
-      if (destination === currentDest || destination.startsWith(`${currentDest}/`)) {
+      const current = buildTransferPath(selectedLocation, '');
+      if ([source, destination].some((p) => p === current || p?.startsWith(`${current}/`))) {
         loadFilesRef.current?.();
       }
     };
@@ -236,7 +236,11 @@ export function useFileList({
       loadFilesRef.current?.();
     };
     transferEmitter.on('transfer:cancelled', handler);
-    return () => transferEmitter.off('transfer:cancelled', handler);
+    transferEmitter.on('transfer:failed', handler);
+    return () => {
+      transferEmitter.off('transfer:cancelled', handler);
+      transferEmitter.off('transfer:failed', handler);
+    };
   }, []);
 
   const displayFiles = useMemo(() => {

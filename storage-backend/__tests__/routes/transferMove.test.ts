@@ -2,6 +2,7 @@
  * Moves that are cancelled, fail or are cleaned up at any moment. The tests keep real state (stored
  * S3 keys, files in temporary directories) and look at which files are left, not at which calls were made.
  */
+import { createHash } from 'crypto';
 import Fastify, { FastifyInstance } from 'fastify';
 import { mkdtempSync, promises as fs, realpathSync } from 'fs';
 import os from 'os';
@@ -20,7 +21,7 @@ import {
 import https from 'https';
 import objectRoutes from '../../src/routes/api/objects/index';
 import transferRoutes from '../../src/routes/api/transfer/index';
-import { forgetWrites } from '../../src/utils/transferPaths';
+import { forgetWrites } from '../../src/utils/transferWrites';
 import { TransferJob, transferQueue } from '../../src/utils/transferQueue';
 
 const mockRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'brewet-move-')));
@@ -74,6 +75,8 @@ function read(id: string): string {
   return content;
 }
 
+const etag = (content: string) => `"${createHash('md5').update(content).digest('hex')}"`;
+
 beforeAll(async () => {
   app = Fastify();
   app.register(transferRoutes, { prefix: '/api/transfer' });
@@ -100,7 +103,10 @@ beforeEach(async () => {
   await fs.mkdir(path.join(mockRoot, 'two'));
 
   s3Mock.reset();
-  s3Mock.on(HeadObjectCommand).callsFake((i) => ({ ContentLength: read(`${i.Bucket}/${i.Key}`).length }));
+  s3Mock.on(HeadObjectCommand).callsFake((i) => {
+    const content = read(`${i.Bucket}/${i.Key}`);
+    return { ContentLength: content.length, ETag: etag(content) };
+  });
   s3Mock.on(ListObjectsV2Command).callsFake((i) => ({
     Contents: [...objects]
       .filter(([id]) => id.startsWith(`${i.Bucket}/${i.Prefix}`))
@@ -108,16 +114,18 @@ beforeEach(async () => {
   }));
   s3Mock.on(CopyObjectCommand).callsFake((i) =>
     operation(`copy ${i.Bucket}/${i.Key}`, () => {
-      objects.set(`${i.Bucket}/${i.Key}`, read(decodeURIComponent(i.CopySource)));
-      return {};
+      const content = read(decodeURIComponent(i.CopySource));
+      objects.set(`${i.Bucket}/${i.Key}`, content);
+      return { CopyObjectResult: { ETag: etag(content) } };
     }),
   );
   s3Mock.on(PutObjectCommand).callsFake(async (i) => {
     const chunks: Buffer[] = [];
     for await (const chunk of Readable.from(i.Body)) chunks.push(Buffer.from(chunk));
     return operation(`put ${i.Bucket}/${i.Key}`, () => {
-      objects.set(`${i.Bucket}/${i.Key}`, Buffer.concat(chunks).toString());
-      return {};
+      const content = Buffer.concat(chunks).toString();
+      objects.set(`${i.Bucket}/${i.Key}`, content);
+      return { ETag: etag(content) };
     });
   });
   s3Mock.on(GetObjectCommand).callsFake((i) =>
@@ -261,20 +269,21 @@ describe('cancel around the source delete', () => {
   });
 
   it.each([
-    ['happened anyway', 'after', { 's3-dest/a.txt': 'A' }],
-    ['did not happen', 'before', { 's3-dest/a.txt': 'A', 's3-source/a.txt': 'A' }],
-  ])('keeps the destination when the source delete reports an error but %s', async (_name, when, expected) => {
-    await put('s3-source/a.txt', 'A');
-    (when === 'after' ? after : before)['delete s3-source/a.txt'] = () => {
+    // Two names, because the path stays in use for a while afterwards
+    ['happened anyway', 'after', 'a1.txt', ['s3-dest/a1.txt']],
+    ['did not happen', 'before', 'a2.txt', ['s3-dest/a2.txt', 's3-source/a2.txt']],
+  ])('keeps the destination when the source delete reports an error but %s', async (_name, when, name, expected) => {
+    await put(`s3-source/${name}`, 'A');
+    (when === 'after' ? after : before)[`delete s3-source/${name}`] = () => {
       throw Object.assign(new Error('InternalError'), { $metadata: { httpStatusCode: 500 } });
     };
-    const id = await start('s3:s3-source', 's3:s3-dest', ['a.txt']);
+    const id = await start('s3:s3-source', 's3:s3-dest', [name]);
     await finished(id);
     await cleanup(id);
 
-    expect(await stored()).toEqual(expected);
-    expect(await progress(id)).toMatchObject({ status: 'failed', error: '"a.txt" was copied, but it is not known whether its source was removed' });
-    expect(await fileOf(id, 'a.txt')).toMatchObject({ sourceRemoval: 'failed' });
+    expect(await stored()).toEqual(Object.fromEntries(expected.map((place) => [place, 'A'])));
+    expect(await progress(id)).toMatchObject({ status: 'failed', error: `"${name}" was copied, but it is not known whether its source was removed` });
+    expect(await fileOf(id, name)).toMatchObject({ sourceRemoval: 'failed' });
   });
 });
 
