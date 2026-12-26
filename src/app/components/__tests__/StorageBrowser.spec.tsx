@@ -374,10 +374,14 @@ describe('StorageBrowser', () => {
       });
     });
 
+    const failed = () => Promise.reject(new Error('Too many requests'));
+    const none = () => Promise.resolve({ locations: [], s3Connected: false });
     it.each([
-      ['another folder', { locationId: 'my-bucket', path: 'b3RoZXIv' }],
-      ['the list of locations', {}],
-    ])('should show uploads in progress again after Back opens %s', async (_label, params) => {
+      ['another folder', { locationId: 'my-bucket', path: 'b3RoZXIv' }, undefined],
+      ['the list of locations', {}, undefined],
+      ['a list of locations that fails', { locationId: 'my-bucket' }, failed],
+      ['an empty list of locations', { locationId: 'my-bucket' }, none],
+    ])('should show uploads in progress again after Back opens %s', async (_label, params, getLocations) => {
       setupMocks({ locationId: 'my-bucket' });
       let finish: () => void = () => {};
       mockStorageService.uploadFile.mockImplementation(
@@ -392,9 +396,11 @@ describe('StorageBrowser', () => {
 
       unmount();
       setupMocks(params);
+      if (getLocations) mockStorageService.getLocations.mockImplementation(getLocations);
       render(<StorageBrowser />);
 
       expect(await screen.findByText('0 of 1 files uploaded')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Cancel Upload' })).toBeInTheDocument();
       await act(async () => finish());
       expect(await screen.findByText('1 of 1 files uploaded')).toBeInTheDocument();
     });

@@ -31,7 +31,10 @@ describe('UploadModal, when the server refuses uploads with 429', () => {
       .mockResolvedValueOnce(answer(200))
       .mockResolvedValueOnce(answer(429, { 'Retry-After': '30' }))
       .mockResolvedValue(answer(200));
-    global.fetch = fetchMock;
+    // Asked first whether it can be reached
+    global.fetch = jest.fn((url: string, init: RequestInit) =>
+      init.method ? fetchMock(url, init) : Promise.resolve(answer(200)),
+    ) as unknown as typeof fetch;
   });
 
   afterEach(() => {
@@ -103,6 +106,8 @@ describe('UploadModal', () => {
   let answerUpload: (path: string) => Response | undefined;
   let cancelled: string[];
   let answerCancel: () => Promise<Response>;
+  /** To the question whether the storage backend can be reached */
+  let answerCheck: () => Promise<Response>;
   let onComplete: jest.Mock;
   let onClose: jest.Mock;
   let onRender: jest.Mock;
@@ -112,11 +117,13 @@ describe('UploadModal', () => {
     cancelled = [];
     answerUpload = () => json(200, {});
     answerCancel = () => Promise.resolve(json(200, { stored: false }));
+    answerCheck = () => Promise.resolve(json(200, { maxFilesPerPage: 100 }));
     onComplete = jest.fn();
     onClose = jest.fn();
     onRender = jest.fn();
     global.fetch = jest.fn((input: string, { method, signal }: RequestInit) => {
       const { pathname, searchParams } = new URL(input, 'http://localhost');
+      if (!method) return answerCheck();
       const last = pathname.split('/').pop() as string;
       if (method === 'DELETE') {
         cancelled.push(last);
@@ -387,7 +394,8 @@ describe('UploadModal', () => {
       await act(async () => uploads[1].answer(json(200, {})));
 
       expect(await screen.findByText('2 of 2 files uploaded')).toBeInTheDocument();
-      const urls = (global.fetch as jest.Mock).mock.calls.map(([url]) => url);
+      const calls = (global.fetch as jest.Mock).mock.calls;
+      const urls = calls.filter(([, init]) => init.method === 'POST').map(([url]) => url);
       expect(urls).toEqual([expect.stringContaining('/api/one/'), expect.stringContaining('/api/two/')]);
     });
 
@@ -475,6 +483,62 @@ describe('UploadModal', () => {
         await waitFor(() => expect(within(row(name) as HTMLElement).getByText(message as string)).toBeInTheDocument());
       }
       expect(screen.getByText('1 of 3 files uploaded')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['is stopped', () => Promise.resolve(json(503, { error: 'Storage backend is unreachable' })), /^Brewet is not running/],
+      ['cannot be reached', () => Promise.reject(new TypeError('Failed to fetch')), /^Failed to fetch$/],
+    ])('sends nothing and does not say "maybe stored" when the storage backend %s', async (_label, unreachable, reason) => {
+      answerCheck = unreachable;
+      answerCancel = unreachable;
+      render(modal(''));
+
+      await drop('a.txt', 'b.txt');
+
+      expect(await screen.findAllByText(reason)).toHaveLength(2);
+      expect(screen.queryByText(/may have been stored/)).not.toBeInTheDocument();
+      expect(sent()).toEqual([]);
+      expect(cancelled).toEqual([]);
+
+      // It is asked again for new files
+      answerCheck = () => Promise.resolve(json(200, {}));
+      await drop('c.txt');
+      await waitFor(() => expect(sent()).toEqual(['c.txt']));
+    });
+
+    it('says "maybe stored" only for the file that was sent when the storage backend stopped', async () => {
+      const stopped = () => json(503, { error: 'Storage backend is unreachable' });
+      answerUpload = (path) => (path === 'a.txt' ? json(200, {}) : undefined);
+      render(modal(''));
+      await drop('a.txt', 'b.txt', 'c.txt');
+      await waitFor(() => expect(sent()).toEqual(['a.txt', 'b.txt']));
+
+      answerCheck = answerCancel = () => Promise.resolve(stopped());
+      await act(async () => uploads[1].answer(stopped()));
+
+      await waitFor(() => expect(row('c.txt')).toHaveTextContent('Brewet is not running'));
+      expect(row('b.txt')).toHaveTextContent('may have been stored');
+      expect(row('c.txt')).not.toHaveTextContent('may have been stored');
+      expect(sent()).toHaveLength(2);
+    });
+
+    it('asks in each project whether the storage backend can be reached', async () => {
+      answerUpload = () => undefined;
+      const { rerender } = render(modal('', 'one'));
+      await drop('a.txt');
+      rerender(modal('', 'two'));
+      await drop('b.txt');
+      answerCheck = () => Promise.resolve(json(503, { error: 'Storage backend is unreachable' }));
+      await act(async () => uploads[0].answer(json(200, {})));
+      expect(await screen.findByText(/^Brewet is not running/)).toBeInTheDocument();
+      expect(sent()).toEqual(['a.txt']);
+    });
+
+    it('sends the file when the check was only refused', async () => {
+      answerCheck = () => Promise.resolve(json(429, { error: 'Too Many Requests' }));
+      render(modal(''));
+      await drop('a.txt');
+      expect(await screen.findByText('1 of 1 files uploaded')).toBeInTheDocument();
     });
 
     it('does not ask after a refusal', async () => {

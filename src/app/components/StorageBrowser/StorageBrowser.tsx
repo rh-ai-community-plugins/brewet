@@ -291,31 +291,46 @@ const StorageBrowser: React.FC = () => {
     </Alert>
   );
 
-  if (locations.length === 0 && locationsAlert) return locationsAlert;
+  // Also without locations: uploads from before may be running
+  const uploadModal = isUploadModalOpen && selectedProject && (
+    <UploadModal
+      isOpen={isUploadModalOpen}
+      namespace={selectedProject}
+      location={selectedLocation}
+      currentPath={currentPath}
+      onClose={() => setIsUploadModalOpen(false)}
+      onComplete={reloadFiles}
+    />
+  );
+
+  if (locations.length === 0 && locationsAlert) return <>{locationsAlert}{uploadModal}</>;
 
   if (locations.length === 0) {
     return (
-      <Alert
-        variant="info"
-        title={s3Connected ? 'S3 connected — no buckets yet' : 'No storage locations found'}
-        isInline
-        actionLinks={
-          <>
-            {s3Connected && (
-              <Button variant="link" isInline onClick={() => navigate('/brewet/storage/manage')}>
-                Go to Storage Management
+      <>
+        <Alert
+          variant="info"
+          title={s3Connected ? 'S3 connected — no buckets yet' : 'No storage locations found'}
+          isInline
+          actionLinks={
+            <>
+              {s3Connected && (
+                <Button variant="link" isInline onClick={() => navigate('/brewet/storage/manage')}>
+                  Go to Storage Management
+                </Button>
+              )}
+              <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
+                Refresh
               </Button>
-            )}
-            <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
-              Refresh
-            </Button>
-          </>
-        }
-      >
-        {s3Connected
-          ? 'Your S3 connection is active but no buckets exist yet. Create a bucket in Storage Management to get started.'
-          : 'No S3 buckets or PVC locations are available. Check your Data Connection and PVC configuration.'}
-      </Alert>
+            </>
+          }
+        >
+          {s3Connected
+            ? 'Your S3 connection is active but no buckets exist yet. Create a bucket in Storage Management to get started.'
+            : 'No S3 buckets or PVC locations are available. Check your Data Connection and PVC configuration.'}
+        </Alert>
+        {uploadModal}
+      </>
     );
   }
 
@@ -500,17 +515,7 @@ const StorageBrowser: React.FC = () => {
         />
       )}
 
-      {/* Upload modal */}
-      {isUploadModalOpen && selectedProject && (
-        <UploadModal
-          isOpen={isUploadModalOpen}
-          namespace={selectedProject}
-          location={selectedLocation}
-          currentPath={currentPath}
-          onClose={() => setIsUploadModalOpen(false)}
-          onComplete={reloadFiles}
-        />
-      )}
+      {uploadModal}
 
       {/* HuggingFace import modal */}
       {isHfImportOpen && selectedLocation && selectedProject && (

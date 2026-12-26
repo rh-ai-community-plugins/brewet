@@ -77,6 +77,11 @@ export class FakeCluster {
       this.objects.set(target, this.stored(body));
       return { status: 201, body: this.get(target) };
     }
+    if (method === 'PUT' && path.endsWith('/scale')) {
+      const scaled = this.objects.get(path.replace(/\/scale$/, ''));
+      if (!scaled) return failure(404, `${path} not found`);
+      return this.handle('PUT', path.replace(/\/scale$/, ''), { ...clone(scaled), spec: { ...scaled.spec, replicas: body.spec.replicas } });
+    }
     if (method === 'PUT') {
       if (!current) return failure(404, `${path} not found`);
       const { resourceVersion } = body.metadata;

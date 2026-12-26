@@ -80,6 +80,15 @@ const isOutcomeUnclear = (err: unknown): boolean => {
   return status === undefined ? err instanceof TypeError : status >= 500 || status === 409;
 };
 
+/** Throws if the storage backend cannot be reached. Other answers, such as 429, are left to the upload. */
+async function checkIsReachable(namespace: string, signal: AbortSignal): Promise<void> {
+  try {
+    await storageService.getMaxFilesPerPage(namespace, signal);
+  } catch (err) {
+    if (isAbortError(err) || isOutcomeUnclear(err)) throw err;
+  }
+}
+
 /** The browser then asks before it closes or reloads the page. */
 const warnBeforeUnload = (event: BeforeUnloadEvent): void => {
   event.preventDefault();
@@ -103,6 +112,8 @@ export class UploadQueue {
   private current: { id: number; controller: AbortController } | null = null;
   private isRunning = false;
   private isWaiting = false;
+  /** Where the storage backend is known to answer. It is asked elsewhere: else it is not certain that a file was not sent. */
+  private reachableNamespace: string | null = null;
 
   private snapshot: Snapshot = { items: [], isWaiting: false };
   private readonly listeners = new Set<() => void>();
@@ -213,6 +224,7 @@ export class UploadQueue {
   private async run(): Promise<void> {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.reachableNamespace = null;
     window.addEventListener('beforeunload', warnBeforeUnload);
     for (let id = this.pending.shift(); id !== undefined; id = this.pending.shift()) {
       const item = this.items.get(id);
@@ -228,10 +240,16 @@ export class UploadQueue {
     const controller = new AbortController();
     const { signal } = controller;
     const uploadId = createUploadId();
-    let isRefused = false;
+    // True as long as the storage backend certainly has not received the file
+    let isNotSent = true;
     this.current = { id, controller };
     this.update(id, 'uploading');
     try {
+      if (this.reachableNamespace !== namespace) {
+        await checkIsReachable(namespace, signal);
+        this.reachableNamespace = namespace;
+      }
+      isNotSent = false;
       await storageService.uploadFile(
         namespace,
         location,
@@ -242,7 +260,7 @@ export class UploadQueue {
           this.isWaiting = waiting;
           this.publish();
           // Cancelling ends the wait too
-          if (!signal.aborted) isRefused = waiting;
+          if (!signal.aborted) isNotSent = waiting;
         },
         uploadId,
       );
@@ -250,13 +268,15 @@ export class UploadQueue {
     } catch (err) {
       if (isAbortError(err)) {
         // All of the data may have been sent already: only the storage backend knows
-        const isStored = isRefused ? false : await cancelAtBackend(namespace, uploadId);
+        const isStored = isNotSent ? false : await cancelAtBackend(namespace, uploadId);
         if (isStored) this.update(id, 'done', STORED_BEFORE_CANCEL);
         else if (isStored === false) this.update(id, 'cancelled', NOT_STORED);
         else this.update(id, 'unknown', 'Cancelled, but it may have been stored: check the file list');
         return;
       }
-      const isStored = isOutcomeUnclear(err) ? await cancelAtBackend(namespace, uploadId) : false;
+      const isUnclear = !isNotSent && isOutcomeUnclear(err);
+      if (isUnclear) this.reachableNamespace = null;
+      const isStored = isUnclear ? await cancelAtBackend(namespace, uploadId) : false;
       const reason = err instanceof Error ? err.message : 'Upload failed';
       if (isStored) this.update(id, 'done', 'Stored, although the upload ended with an error');
       else if (isStored === false) this.update(id, 'error', reason);
