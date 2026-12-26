@@ -1,5 +1,5 @@
 /**
- * Which transfer is using which path, and which one wrote it.
+ * Which transfer is using which path.
  *
  * A path is identified by a key (see pathKey) that is the same for every job and every location
  * through which the file can be reached.
@@ -7,7 +7,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import { validateEntryPath, validatePath } from './localStorage';
-import type { TransferFileJob } from './transferQueue';
 
 /** Thrown when another transfer uses a path. `free` resolves when it is worth trying again. */
 export class PathsBusy extends Error {
@@ -15,6 +14,12 @@ export class PathsBusy extends Error {
     super('Waiting for another transfer of the same file');
   }
 }
+
+/** Thrown when S3 did not say whether it carried out a delete. It may still do so. */
+export class UnansweredDelete extends Error {}
+
+/** How long nobody may write to a path after an unanswered delete */
+const UNANSWERED_DELETE_HOLD_MS = 5000;
 
 const locks = new Map<string, Promise<void>>();
 
@@ -24,7 +29,7 @@ const locks = new Map<string, Promise<void>>();
  *
  * @returns Releases the paths
  */
-export function lockPaths(keys: string[]): () => void {
+function lockPaths(keys: string[]): () => void {
   const busy = keys.map((key) => locks.get(key)).filter((lock) => lock !== undefined);
   if (busy.length > 0) throw new PathsBusy(Promise.all(busy));
 
@@ -39,13 +44,25 @@ export function lockPaths(keys: string[]): () => void {
   };
 }
 
-/** Runs `fn` while holding the paths; throws PathsBusy if they are in use. */
-export async function withPaths<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
-  const release = lockPaths(keys);
+/**
+ * Runs `fn` while holding the paths; throws PathsBusy if they are in use. `fn` can take another path
+ * with `alsoLock`. The paths stay locked for a while after an unanswered delete.
+ */
+export async function withPaths<T>(
+  keys: string[],
+  fn: (alsoLock: (key: string) => void) => Promise<T>,
+): Promise<T> {
+  const releases = [lockPaths(keys)];
+  const release = () => releases.forEach((r) => r());
+  let hold = false;
   try {
-    return await fn();
+    return await fn((key) => releases.push(lockPaths([key])));
+  } catch (err: unknown) {
+    hold = err instanceof UnansweredDelete;
+    throw err;
   } finally {
-    release();
+    if (hold) setTimeout(release, UNANSWERED_DELETE_HOLD_MS).unref();
+    else release();
   }
 }
 
@@ -103,39 +120,4 @@ export async function destinationKey(file: StoragePath): Promise<string> {
     await fs.mkdir(path.dirname(absolutePath), { recursive: true });
   }
   return pathKey(file);
-}
-
-/** The files that were written to a path, by jobs that the queue still knows */
-const writers = new Map<string, Set<TransferFileJob>>();
-
-/** Call while holding the path, before writing to it. */
-export function noteWrite(key: string, file: TransferFileJob): void {
-  const files = writers.get(key) ?? new Set();
-  // This write may fail and leave the moved file in place, so cleanup must not delete it
-  if ([...files].some((other) => other !== file && other.sourceRemoval)) file.cleanup = 'keep';
-  writers.set(key, files.add(file));
-}
-
-/** Call while holding the path, before removing the source: the file at `key` may now be the only copy. */
-export function noteMove(key: string, file: TransferFileJob): void {
-  file.sourceRemoval = 'started';
-  for (const other of writers.get(key) ?? []) {
-    if (other !== file) other.cleanup = 'keep';
-  }
-}
-
-/** Call while holding the path, after removing the file with this entryKey: earlier jobs have nothing left to delete there. */
-export function noteRemoved(key: string): void {
-  writers.get(key)?.forEach((file) => {
-    file.cleanup = 'done';
-  });
-  writers.delete(key);
-}
-
-/** Forgets files whose job can no longer be cleaned up. */
-export function forgetWrites(files: Set<TransferFileJob>): void {
-  for (const [key, known] of writers) {
-    known.forEach((file) => files.has(file) && known.delete(file));
-    if (known.size === 0) writers.delete(key);
-  }
 }

@@ -832,7 +832,10 @@ describe('StorageBrowser', () => {
       capturedTransferSelectedFiles = null;
     });
 
-    it('should no longer list or select files that a cancelled move took away', async () => {
+    it.each([
+      'transfer:cancelled',
+      'transfer:failed',
+    ] as const)('should no longer list or select files that a move took away: %s', async (event) => {
       setupMocks({ locationId: 'my-bucket' });
       render(<StorageBrowser />);
       expect(await screen.findByText('readme.txt')).toBeInTheDocument();
@@ -840,11 +843,24 @@ describe('StorageBrowser', () => {
       expect(await screen.findByText(/3 items selected/)).toBeInTheDocument();
 
       mockStorageService.listFiles.mockResolvedValue({ ...mockFileResponse, files: mockFileResponse.files.slice(2) });
-      act(() => transferEmitter.emit('transfer:cancelled', { jobId: 'j' }));
+      act(() => transferEmitter.emit(event, { jobId: 'j' }));
 
       await waitFor(() => expect(screen.queryByText('readme.txt')).not.toBeInTheDocument());
       expect(screen.getByText('data.csv')).toBeInTheDocument();
       expect(screen.queryByText(/items? selected/)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ['its source', { source: 's3:my-bucket/dir', destination: 's3:other' }, true],
+      ['its destination', { source: 's3:other', destination: 's3:my-bucket' }, true],
+      ['something else', { source: 's3:my-bucket-2', destination: 's3:other' }, false],
+    ])('should refresh the list after a transfer when it shows %s', async (_name, paths, isRefreshed) => {
+      setupMocks({ locationId: 'my-bucket' });
+      render(<StorageBrowser />);
+      await screen.findByText('readme.txt');
+      mockStorageService.listFiles.mockClear();
+      act(() => transferEmitter.emit('transfer:completed', { jobId: 'j', ...paths }));
+      expect(mockStorageService.listFiles).toHaveBeenCalledTimes(isRefreshed ? 1 : 0);
     });
 
     it('should pass all selected files to TransferModal even when search hides some', async () => {

@@ -52,7 +52,7 @@ function answer(req: http.IncomingMessage, res: http.ServerResponse): void {
     res.end('<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>');
   } else {
     const content = objects.get(id);
-    res.writeHead(content ? 200 : 404, { 'content-length': content?.length ?? 0 });
+    res.writeHead(content ? 200 : 404, { 'content-length': content?.length ?? 0, etag: `"${content}"` });
     res.end(req.method === 'GET' ? content : undefined);
   }
 }

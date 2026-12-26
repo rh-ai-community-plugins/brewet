@@ -28,7 +28,7 @@ import { CloudIcon, FolderIcon, FolderOpenIcon } from '@patternfly/react-icons';
 import { storageService } from '~/app/services/storageService';
 import { formatBytes } from '~/app/utils/format';
 import { transferEmitter } from '~/app/utils/emitter';
-import { buildTransferPath } from '~/app/utils/transferUtils';
+import { buildTransferPath, watchTransfer } from '~/app/utils/transferUtils';
 import type {
   StorageLocation,
   FileInfo,
@@ -54,6 +54,11 @@ interface TransferModalProps {
 
 const MAX_LISTED_FILES = 100;
 
+const MAX_MESSAGE_LENGTH = 2000;
+
+const limitText = (text: string) =>
+  text.length > MAX_MESSAGE_LENGTH ? `${text.slice(0, MAX_MESSAGE_LENGTH)}...` : text;
+
 const fileCount = (n: number) => `${n} file${n !== 1 ? 's' : ''}`;
 
 /** What a cancelled move did to its files */
@@ -62,6 +67,12 @@ const groupMovedFiles = (files: TransferFileJob[]) => ({
   unconfirmed: files.filter((f) => f.sourceRemoval && f.sourceRemoval !== 'done'),
   notMoved: files.filter((f) => !f.sourceRemoval),
 });
+
+const describeFile = (f: TransferFileJob) => {
+  if (f.status !== 'failed' || !f.error) return f.destinationPath;
+  // An older storage backend does not name the file in every message
+  return f.error.includes(f.sourcePath) ? f.error : `"${f.sourcePath}": ${f.error}`;
+};
 
 const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ title, files }) =>
   files.length > 0 ? (
@@ -73,7 +84,7 @@ const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ titl
       <div className="transfer-modal__conflict-list" role="region" aria-label={title} tabIndex={0}>
         <List>
           {files.slice(0, MAX_LISTED_FILES).map((f, i) => (
-            <ListItem key={i}>{f.destinationPath}</ListItem>
+            <ListItem key={i}>{describeFile(f)}</ListItem>
           ))}
           {files.length > MAX_LISTED_FILES && <ListItem>and {files.length - MAX_LISTED_FILES} more</ListItem>}
         </List>
@@ -83,7 +94,8 @@ const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ titl
 
 /**
  * Cleanup of the copies that a cancelled transfer leaves at the destination. 'unsupported': not
- * done, because the storage backend of the project is too old to spare the files that were moved.
+ * done, because the storage backend of the project is too old to spare the files that were moved,
+ * and those that were there before.
  */
 type CleanupState = 'running' | 'done' | 'incomplete' | 'unsupported';
 
@@ -120,9 +132,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   const [cleanupState, setCleanupState] = useState<CleanupState>('running');
   const [isCancelling, setIsCancelling] = useState(false);
   const [isStartingTransfer, setIsStartingTransfer] = useState(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
   const mountedRef = useRef(true);
-  const pollIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const destLocation = useMemo(
@@ -149,24 +159,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
     [sourceLocation, currentPath],
   );
 
-  const cleanupEventSource = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
-    if (pollIntervalRef.current) {
-      clearTimeout(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
     return () => {
       mountedRef.current = false;
       abortControllerRef.current?.abort();
-      cleanupEventSource();
     };
-  }, [cleanupEventSource]);
+  }, []);
 
   useEffect(() => {
     if (!destLocation) {
@@ -209,7 +207,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const { jobId: id } = cancelled;
       const update = (state: CleanupState) => mountedRef.current && setCleanupState(state);
 
-      if (deleteSource && !cancelled.cleanupKeepsMovedFiles) {
+      if (!cancelled.cleanupKeepsMovedFiles) {
         update('unsupported');
       } else {
         update('running');
@@ -219,19 +217,17 @@ const TransferModal: React.FC<TransferModalProps> = ({
         } catch {
           update('incomplete');
         }
-        if (deleteSource) {
-          // The last files may still have been moving when the job was cancelled: ask how that ended
-          try {
-            const final = await storageService.getTransferProgress(namespace, id);
-            if (mountedRef.current) setProgress(final);
-          } catch {
-            // Those files then stay listed as not confirmed
-          }
+        // The last files may still have been on their way when the job was cancelled: ask how that ended
+        try {
+          const final = await storageService.getTransferProgress(namespace, id);
+          if (mountedRef.current) setProgress(final);
+        } catch {
+          // Files that were being moved then stay listed as not confirmed
         }
       }
       transferEmitter.emit('transfer:cancelled', { jobId: id });
     },
-    [namespace, deleteSource],
+    [namespace],
   );
 
   const startTransfer = useCallback(
@@ -239,85 +235,39 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const request = buildRequest(resolution);
       if (!request || !destLocation) return;
 
-      abortControllerRef.current?.abort();
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
       setIsStartingTransfer(true);
       setTransferError(null);
       try {
-        const result = await storageService.initiateTransfer(namespace, request, controller.signal);
-        if (!mountedRef.current) return;
+        const result = await storageService.initiateTransfer(namespace, request);
+        const { jobId: id } = result;
+        const { destination } = request;
+        if (mountedRef.current) setJobId(id);
+        transferEmitter.emit('transfer:started', { jobId: id, destination });
 
-        setJobId(result.jobId);
-        const destination = request.destination;
-        transferEmitter.emit('transfer:started', { jobId: result.jobId, destination });
-
-        const sseUrl = storageService.getTransferSseUrl(namespace, result.sseUrl);
-        const es = new EventSource(sseUrl);
-        eventSourceRef.current = es;
-
-        es.addEventListener('progress', (event) => {
-          try {
-            const data = JSON.parse(event.data) as TransferProgress;
-            if (!mountedRef.current) {
-              es.close();
-              return;
+        // Goes on when the modal is closed, so that the file list is refreshed and a cancel cleaned up
+        watchTransfer(namespace, result, {
+          onProgress: (data) => {
+            if (mountedRef.current) {
+              setTransferError(null);
+              setProgress(data);
             }
-            setProgress(data);
-
-            if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
-              es.close();
-              eventSourceRef.current = null;
-
-              if (data.status === 'completed') {
-                transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
-                onComplete();
-              } else if (data.status === 'cancelled') {
-                cleanUpCancelled(data);
-              }
+            if (data.status === 'completed') {
+              transferEmitter.emit('transfer:completed', { jobId: id, source: request.source, destination });
+              // onComplete closes the modal, which would hide what was skipped
+              if (mountedRef.current && !data.files.some((f) => f.result === 'skipped')) onComplete();
+            } else if (data.status === 'cancelled') {
+              cleanUpCancelled(data);
+            } else if (data.status === 'failed') {
+              transferEmitter.emit('transfer:failed', { jobId: id });
             }
-          } catch {
-            // ignore parse errors from keep-alive comments
-          }
+          },
+          onConnectionLost: () => {
+            if (mountedRef.current) {
+              setTransferError('Progress connection lost. The transfer continues in the background.');
+            }
+          },
         });
-
-        es.onerror = () => {
-          es.close();
-          eventSourceRef.current = null;
-          if (!mountedRef.current) return;
-          setTransferError('Progress connection lost. The transfer continues in the background.');
-
-          const schedulePoll = () => {
-            const doPoll = async () => {
-              try {
-                const status = await storageService.getTransferProgress(namespace, result.jobId);
-                if (!mountedRef.current) return;
-                setProgress(status);
-                if (status.status === 'completed' || status.status === 'failed' || status.status === 'cancelled') {
-                  pollIntervalRef.current = null;
-                  setTransferError(null);
-                  if (status.status === 'completed') {
-                    transferEmitter.emit('transfer:completed', { jobId: result.jobId, destination });
-                    onComplete();
-                  } else if (status.status === 'cancelled') {
-                    cleanUpCancelled(status);
-                  }
-                } else {
-                  schedulePoll();
-                }
-              } catch {
-                if (mountedRef.current) {
-                  schedulePoll();
-                }
-              }
-            };
-            pollIntervalRef.current = setTimeout(doPoll, 3000);
-          };
-          schedulePoll();
-        };
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
         if (!mountedRef.current) return;
         setTransferError(err instanceof Error ? err.message : 'Failed to start transfer.');
       } finally {
@@ -341,11 +291,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
       const result = await storageService.checkConflicts(namespace, request, controller.signal);
       if (!mountedRef.current) return;
       setConflictResult(result);
-      if (result.conflicts.length > 0) {
+      if (result.conflicts.length > 0 || result.unchecked?.length) {
         setStep('conflicts');
       } else {
         setStep('progress');
-        startTransfer('overwrite');
+        // Nobody has agreed to replace a file that appears from now on
+        startTransfer('skip');
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -545,25 +496,51 @@ const TransferModal: React.FC<TransferModalProps> = ({
   const renderConflictsStep = () => (
     <>
       <ModalBody>
-        {conflictResult && conflictResult.conflicts.length > 0 && (
+        {conflictResult && (
           <>
-            <Alert
-              variant="warning"
-              title={`${conflictResult.conflicts.length} file${conflictResult.conflicts.length !== 1 ? 's' : ''} already exist at the destination`}
-              isInline
-              className="pf-v6-u-mb-md"
-            />
+            {conflictResult.conflicts.length > 0 && (
+              <>
+                <Alert
+                  variant="warning"
+                  title={`${conflictResult.conflicts.length} file${conflictResult.conflicts.length !== 1 ? 's' : ''} already exist at the destination`}
+                  isInline
+                  className="pf-v6-u-mb-md"
+                />
 
-            <List isPlain className="pf-v6-u-mb-md transfer-modal__conflict-list">
-              {conflictResult.conflicts.map((c) => (
-                <ListItem key={c.path}>
-                  {c.path}{' '}
-                  <Content component="small">
-                    (source: {c.sourceSize === null ? 'unknown size' : formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
-                  </Content>
-                </ListItem>
-              ))}
-            </List>
+                <List isPlain className="pf-v6-u-mb-md transfer-modal__conflict-list">
+                  {conflictResult.conflicts.map((c) => (
+                    <ListItem key={c.path}>
+                      {c.path}{' '}
+                      <Content component="small">
+                        (source: {c.sourceSize === null ? 'unknown size' : formatBytes(c.sourceSize)}, dest: {formatBytes(c.destinationSize)})
+                      </Content>
+                    </ListItem>
+                  ))}
+                </List>
+              </>
+            )}
+
+            {!!conflictResult.unchecked?.length && (
+              <Alert
+                variant="warning"
+                title={`Brewet could not check whether ${fileCount(conflictResult.unchecked.length)} already exist${conflictResult.unchecked.length === 1 ? 's' : ''} at the destination`}
+                isInline
+                className="pf-v6-u-mb-md"
+              >
+                <p>
+                  With &quot;Skip&quot; or &quot;Rename&quot;, such a file is not transferred if it still cannot be
+                  checked then. With &quot;Overwrite&quot;, an existing file may be replaced.
+                </p>
+                <List className="transfer-modal__conflict-list">
+                  {conflictResult.unchecked.slice(0, MAX_LISTED_FILES).map((name) => (
+                    <ListItem key={name}>{name}</ListItem>
+                  ))}
+                  {conflictResult.unchecked.length > MAX_LISTED_FILES && (
+                    <ListItem>and {conflictResult.unchecked.length - MAX_LISTED_FILES} more</ListItem>
+                  )}
+                </List>
+              </Alert>
+            )}
 
             {conflictResult.warning && (
               <Alert variant="info" title={conflictResult.warning} isInline className="pf-v6-u-mb-md" />
@@ -574,6 +551,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
                 id="conflict-overwrite"
                 name="conflict-resolution"
                 label="Overwrite existing files"
+                description="A replaced file cannot be restored, even if you cancel the transfer."
                 isChecked={conflictResolution === 'overwrite'}
                 onChange={() => setConflictResolution('overwrite')}
               />
@@ -616,16 +594,22 @@ const TransferModal: React.FC<TransferModalProps> = ({
     </>
   );
 
+  const skippedFiles = useMemo(
+    () => (progress?.files ?? []).filter((f) => f.result === 'skipped' && f.status === 'completed'),
+    [progress],
+  );
+
   const cancelledFiles = useMemo(() => groupMovedFiles(progress?.files ?? []), [progress]);
 
-  const renderCancelled = ({ completedFiles, totalFiles }: TransferProgress) => {
+  const renderCancelled = ({ completedFiles, totalFiles, files }: TransferProgress) => {
     if (cleanupState === 'unsupported') {
       return (
         <>
           <p>
-            Brewet cannot tell which files were moved, because this project runs an older storage backend. Files may
-            be at the source, at the destination, or both: check both locations. Nothing was removed from the
-            destination.
+            {deleteSource
+              ? 'Brewet cannot tell which files were moved, because this project runs an older storage backend. Files may be at the source, at the destination, or both: check both locations.'
+              : 'Brewet cannot tell which copies can be removed, because this project runs an older storage backend. Copies may still be at the destination.'}{' '}
+            Nothing was removed from the destination.
           </p>
           <p>
             To update the storage backend, click &quot;Edit Brewet configuration&quot; (the pencil icon in the
@@ -636,13 +620,14 @@ const TransferModal: React.FC<TransferModalProps> = ({
     }
 
     const { moved, unconfirmed, notMoved } = cancelledFiles;
+    const replaced = files.filter((f) => f.result === 'replaced').length;
     return (
       <>
         {deleteSource ? (
           <>
             <p>
-              {fileCount(moved.length)} moved to the destination, {fileCount(notMoved.length)} not moved and still at
-              the source.
+              {fileCount(moved.length)} moved to the destination, {fileCount(notMoved.length)} not moved and not
+              removed from the source by this transfer.
             </p>
             {unconfirmed.length > 0 && (
               <p>
@@ -660,6 +645,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
         {cleanupState === 'done' && !deleteSource && <p>The copies were removed from the destination.</p>}
         {cleanupState === 'incomplete' && (
           <p>Some copies could not be removed and may still be at the destination.</p>
+        )}
+        {cleanupState !== 'running' && replaced > 0 && (
+          <p>
+            {fileCount(replaced)} had already replaced an existing file and {replaced === 1 ? 'was' : 'were'} not
+            removed. The earlier version cannot be restored.
+          </p>
         )}
       </>
     );
@@ -713,14 +704,27 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'completed' && (
               <Alert variant="success" title="Transfer completed" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} file{progress.completedFiles !== 1 ? 's' : ''} transferred
-                successfully ({formatBytes(progress.loadedBytes)}).
+                {fileCount(progress.completedFiles - skippedFiles.length)} transferred successfully (
+                {formatBytes(progress.loadedBytes)}).
+                {skippedFiles.length > 0 &&
+                  ` ${fileCount(skippedFiles.length)} skipped, because the name was already taken.`}
               </Alert>
             )}
 
             {progress.status === 'failed' && (
-              <Alert variant="danger" title="Transfer failed" isInline className="pf-v6-u-mt-md">
-                {progress.error ?? 'The transfer encountered an error.'}
+              <Alert
+                variant="danger"
+                title={progress.completedFiles > 0 ? 'Some files were not transferred' : 'Transfer failed'}
+                isInline
+                className="pf-v6-u-mt-md"
+              >
+                {progress.completedFiles > 0 && (
+                  <p>
+                    {progress.completedFiles} of {progress.totalFiles} files completed, {progress.failedFiles} failed.
+                  </p>
+                )}
+                {/* An older storage backend does not limit the length */}
+                <p>{limitText(progress.error ?? 'The transfer encountered an error.')}</p>
               </Alert>
             )}
 
@@ -733,6 +737,12 @@ const TransferModal: React.FC<TransferModalProps> = ({
         )}
 
         {/* Outside the live region, which would read out every name */}
+        {progress?.status === 'failed' && progress.failedFiles > 1 && (
+          <FileNames title="Failed" files={progress.files.filter((f) => f.status === 'failed')} />
+        )}
+        {(progress?.status === 'failed' || progress?.status === 'completed') && (
+          <FileNames title="Skipped, because the name was already taken" files={skippedFiles} />
+        )}
         {progress?.status === 'cancelled' && deleteSource && cleanupState !== 'unsupported' && (
           <>
             <FileNames title="Moved" files={cancelledFiles.moved} />
@@ -760,10 +770,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
         )}
         <Button
           variant={isFinished || transferError ? 'primary' : 'link'}
-          onClick={() => {
-            cleanupEventSource();
-            onClose();
-          }}
+          onClick={onClose}
         >
           {isFinished || transferError ? 'Close' : 'Close (Transfer continues in background)'}
         </Button>
@@ -780,10 +787,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   return (
     <Modal
       isOpen
-      onClose={() => {
-        cleanupEventSource();
-        onClose();
-      }}
+      onClose={onClose}
       aria-label="Transfer files"
       variant="medium"
     >

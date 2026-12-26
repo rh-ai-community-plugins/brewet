@@ -1,7 +1,8 @@
 import { EventEmitter } from 'events';
 import pLimit from 'p-limit';
 import { getMaxConcurrentTransfers } from './config';
-import { forgetWrites, PathsBusy } from './transferPaths';
+import { PathsBusy } from './transferPaths';
+import { forgetWrites } from './transferWrites';
 
 export type TransferStatus = 'queued' | 'active' | 'completed' | 'failed' | 'cancelled';
 export type TransferFileStatus = 'pending' | 'active' | 'completed' | 'failed' | 'cancelled';
@@ -23,10 +24,11 @@ export interface TransferFileJob {
    */
   sourceRemoval?: 'started' | 'done' | 'failed';
   /**
-   * Set when cleanup must leave the destination alone: another job moved a file there ('keep'), or
-   * there is nothing of this job (any more) to delete ('done')
+   * What this file did at the destination: 'skipped' because the name was taken, 'replaced' the
+   * file that was there, or 'added' one (also when that is uncertain). Unset if it left nothing
+   * there, or cleanup removed it.
    */
-  cleanup?: 'keep' | 'done';
+  result?: 'skipped' | 'replaced' | 'added';
 }
 
 export interface TransferProgress {
@@ -42,7 +44,10 @@ export interface TransferProgress {
   currentFile?: string;
   error?: string;
   files: TransferFileJob[];
-  /** Tells the dialog that cleanup never deletes a moved file. Older versions do not send it. */
+  /**
+   * Tells the dialog that cleanup deletes neither a moved file nor one that was there before. Older
+   * versions do not send it.
+   */
   cleanupKeepsMovedFiles: true;
 }
 
@@ -70,6 +75,29 @@ export type TransferExecutor = (
 ) => Promise<void>;
 
 let jobCounter = 0;
+
+const MAX_LISTED_ERRORS = 5;
+
+/** The first few reasons, each once with a count; every file has its own in `files`. */
+function summarizeErrors(failedFiles: TransferFileJob[]): string {
+  const reasons = new Map<string, { first: string; count: number }>();
+  for (const { sourcePath, error } of failedFiles) {
+    if (!error) continue;
+    const reason = error.replace(`"${sourcePath}"`, '');
+    const known = reasons.get(reason);
+    if (known) known.count++;
+    else reasons.set(reason, { first: error, count: 1 });
+  }
+
+  const files = (n: number) => `${n} more file${n === 1 ? '' : 's'}`;
+  const all = [...reasons.values()];
+  const listed = all
+    .slice(0, MAX_LISTED_ERRORS)
+    .map(({ first, count }) => (count > 1 ? `${first} (and ${files(count - 1)})` : first));
+  const others = all.slice(MAX_LISTED_ERRORS).reduce((sum, { count }) => sum + count, 0);
+  if (others > 0) listed.push(`and ${files(others)}`);
+  return listed.join('; ') || 'Transfer failed';
+}
 
 const JOB_TTL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -195,6 +223,7 @@ export class TransferQueue extends EventEmitter {
     const hasFailures = job.files.some((f) => f.status === 'failed');
     job.status = hasFailures ? 'failed' : 'completed';
     job.completedAt = Date.now();
+    if (!hasFailures) forgetWrites(job.files); // Never cleaned up
 
     this.emitProgress(job.id, true);
     this.lastEmitTime.delete(job.id);
@@ -271,9 +300,7 @@ export class TransferQueue extends EventEmitter {
   private buildProgress(job: TransferJob): TransferProgress {
     const activeFile = job.files.find((f) => f.status === 'active');
     const failedFiles = job.files.filter((f) => f.status === 'failed');
-    const error = job.status === 'failed'
-      ? failedFiles.map((f) => f.error).filter(Boolean).join('; ') || 'Transfer failed'
-      : undefined;
+    const error = job.status === 'failed' ? summarizeErrors(failedFiles) : undefined;
     return {
       jobId: job.id,
       status: job.status,

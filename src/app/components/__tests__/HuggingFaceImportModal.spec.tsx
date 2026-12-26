@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import HuggingFaceImportModal from '../StorageBrowser/HuggingFaceImportModal';
 import { storageService } from '~/app/services/storageService';
+import { transferEmitter } from '~/app/utils/emitter';
 import type { StorageLocation } from '~/app/types/storage';
 
 jest.mock('~/app/services/storageService');
@@ -453,5 +454,79 @@ describe('HuggingFaceImportModal', () => {
     expect(defaultProps.onClose).toHaveBeenCalled();
 
     delete (globalThis as Record<string, unknown>).EventSource;
+  });
+
+  it.each(['open', 'closed'])('should import into the folder that is shown, and refresh the list when the modal is %s', async (state) => {
+    mockStorageService.importHuggingFace.mockResolvedValue({
+      jobId: 'job-f', sseUrl: '/api/transfer/progress/job-f', fileCount: 1, modelId: 'owner/model',
+    });
+    const mockES = { addEventListener: jest.fn(), close: jest.fn() };
+    (globalThis as Record<string, unknown>).EventSource = jest.fn(() => mockES);
+    const refresh = jest.fn();
+    transferEmitter.on('transfer:completed', refresh);
+
+    const { unmount } = render(<HuggingFaceImportModal {...defaultProps} location={pvcLocation} currentPath="models/" />);
+    await userEvent.type(screen.getByLabelText('Model ID *'), 'owner/model');
+    await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
+    // The storage backend would put the prefix below a `localPath`
+    expect(mockStorageService.importHuggingFace.mock.calls[0][1]).toMatchObject({ prefix: 'models/owner/model' });
+    expect(mockStorageService.importHuggingFace.mock.calls[0][1]).not.toHaveProperty('localPath');
+
+    if (state === 'closed') unmount();
+    expect(mockES.close).not.toHaveBeenCalled();
+    act(() => {
+      mockES.addEventListener.mock.calls[0][1]({ data: JSON.stringify({ jobId: 'job-f', status: 'completed', files: [] }) });
+    });
+    expect(refresh).toHaveBeenCalledWith({ jobId: 'job-f', destination: 'local:local-0/models' });
+    expect(defaultProps.onComplete).toHaveBeenCalledTimes(state === 'closed' ? 0 : 1);
+    expect(mockES.close).toHaveBeenCalled();
+
+    transferEmitter.off('transfer:completed', refresh);
+    delete (globalThis as Record<string, unknown>).EventSource;
+  });
+
+  describe('after a cancel', () => {
+    afterEach(() => {
+      delete (globalThis as Record<string, unknown>).EventSource;
+    });
+
+    async function cancelled(rest: object) {
+      mockStorageService.importHuggingFace.mockResolvedValue({
+        jobId: 'job-r', sseUrl: '/api/transfer/progress/job-r', fileCount: 2, modelId: 'owner/model',
+      });
+      const mockES = { addEventListener: jest.fn(), close: jest.fn() };
+      (globalThis as Record<string, unknown>).EventSource = jest.fn(() => mockES);
+      defaultProps.onClose.mockClear();
+      render(<HuggingFaceImportModal {...defaultProps} />);
+      await userEvent.type(screen.getByLabelText('Model ID *'), 'owner/model');
+      expect(screen.getByText(/Files that already exist there are replaced/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Import' }));
+      await waitFor(() => expect(mockES.addEventListener).toHaveBeenCalled());
+      const file = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' };
+      act(() => {
+        mockES.addEventListener.mock.calls[0][1]({
+          data: JSON.stringify({
+            jobId: 'job-r', status: 'cancelled', type: 'huggingface', totalFiles: 2, completedFiles: 2, failedFiles: 0,
+            cancelledFiles: 0, totalBytes: 2, loadedBytes: 2, cleanupKeepsMovedFiles: true,
+            files: [{ ...file, result: 'replaced' }, { ...file, sourcePath: 'b', result: 'added' }], ...rest,
+          }),
+        });
+      });
+    }
+
+    it('should say that replaced files stay, and when files could not be deleted', async () => {
+      mockStorageService.cleanupTransfer.mockResolvedValue({ cleaned: 0, errors: 1, remaining: 1, jobId: 'job-r' });
+      await cancelled({});
+      expect(screen.getByText(/1 of them replaced an existing file and will not be deleted/)).toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'Delete Files' }));
+      expect(await screen.findByText(/could not be deleted and may still be there/)).toBeInTheDocument();
+      expect(defaultProps.onClose).not.toHaveBeenCalled();
+    });
+
+    it('should warn that an older storage backend deletes replaced files too', async () => {
+      await cancelled({ cleanupKeepsMovedFiles: undefined });
+      expect(screen.getByText(/deleting also removes files that replaced an earlier version/)).toBeInTheDocument();
+    });
   });
 });

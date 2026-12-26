@@ -102,6 +102,8 @@ beforeEach(() => {
   config.updateProxyConfig('', '', '');
   for (const list of [proxied, served, resolved]) list.length = 0;
   redirects.clear();
+  // Another test file may have left a connection open, which would be used without a lookup
+  https.globalAgent.destroy();
   jest.spyOn(dns, 'lookup').mockImplementation(((host: string, options: any, callback: any) => {
     resolved.push(host);
     if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
@@ -439,9 +441,9 @@ describe('Hugging Face', () => {
     served.length = 0;
     proxied.length = 0;
     const [, [file], download] = queue.mock.calls[0];
-    // The upload that follows needs a real S3 server
+    // The upload that follows needs a real S3 server, as does the check before for an existing file
     await download(file, new AbortController().signal, () => undefined).catch(() => undefined);
-    expect(served.slice(0, 4)).toEqual(hops);
+    expect(served.filter((request) => request.startsWith('GET ')).slice(0, 4)).toEqual(hops);
     expect(proxied).toEqual(expectedAtProxy);
   });
 });

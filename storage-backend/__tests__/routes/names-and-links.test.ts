@@ -16,6 +16,7 @@ import transferRoutes from '../../src/routes/api/transfer/index';
 import { updateLocalStoragePaths, updateS3Config } from '../../src/utils/config';
 import { deleteFileOrDirectory, validateEntryPath } from '../../src/utils/localStorage';
 import * as transferPaths from '../../src/utils/transferPaths';
+import { forgetWrites } from '../../src/utils/transferWrites';
 import { TransferJob, transferQueue } from '../../src/utils/transferQueue';
 import { FakeS3 } from '../helpers/fakeS3';
 
@@ -125,7 +126,7 @@ beforeEach(async () => {
   s3.reset([]);
   // A new folder can get the inode of a removed one, and with it what is known about its files
   const { jobs } = transferQueue as unknown as { jobs: Map<string, TransferJob> };
-  transferPaths.forgetWrites(new Set([...jobs.values()].flatMap((job) => job.files)));
+  forgetWrites(new Set([...jobs.values()].flatMap((job) => job.files)));
   jobs.clear();
   sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'brewet-literal-')));
   root = path.join(sandbox, 'one/two/pvc');
@@ -658,8 +659,10 @@ describe('links at the destination of a transfer', () => {
 
     const { json } = await request('POST', `/transfer/${job.jobId}/cleanup`);
 
-    expect(json).toMatchObject({ cleaned: 1, errors: 0 });
-    expect(await names()).toEqual(['target.txt']);
+    // The transfer replaced the content of the target, which was there before
+    expect(json).toMatchObject({ cleaned: 0, replaced: 1, remaining: 0, errors: 0 });
+    expect(await names()).toEqual(['link', 'target.txt']);
+    expect(await isLink('link')).toBe(true);
     expect(await read(root, 'target.txt')).toBe('for the link');
   });
 
@@ -674,6 +677,7 @@ describe('links at the destination of a transfer', () => {
   });
 
   it('can be moved away without ending the cleanup of their target', async () => {
+    await fs.unlink(path.join(root, 'target.txt')); // So that the job adds it
     const job = await start({ source: 's3:bucket', items: [file('target.txt'), file('missing')] });
     await transfer({
       source: 'local:local-0',
@@ -692,15 +696,15 @@ describe('links at the destination of a transfer', () => {
     ['source', { source: 'local:local-0', destination: 's3:bucket/to' }, true],
   ])('are looked at again if they change before the %s is locked', async (_label, places, deleteSource) => {
     const folderKey = (await transferPaths.pathKey({ type: 'local', locationId: 'local-0', path: 'x' })).slice(0, -1);
-    const { lockPaths } = jest.requireActual('../../src/utils/transferPaths');
+    const { withPaths } = transferPaths;
     const locked: string[][] = [];
-    const spy = jest.spyOn(transferPaths, 'lockPaths').mockImplementation((keys) => {
+    const spy = jest.spyOn(transferPaths, 'withPaths').mockImplementation((keys, fn) => {
       if (locked.push(keys) === 1) {
         // A real file takes the place of the link
         unlinkSync(path.join(root, 'link'));
         writeFileSync(path.join(root, 'link'), 'a real file');
       }
-      return lockPaths(keys);
+      return withPaths(keys, fn);
     });
 
     const job = await transfer({ ...places, items: [file('link')], deleteSource });
@@ -792,25 +796,18 @@ describe('links at the destination of a transfer', () => {
     expect(await Promise.all(places.map((name) => read(name).catch(() => '')))).toContain('the only copy');
   });
 
-  it('to a missing folder do not stop a move from a PVC, which replaces them', async () => {
+  it.each(['S3', 'a PVC'])('to a missing folder do not stop a move from %s, which replaces them', async (from) => {
     await link('no folder/x', 'nowhere');
     await write('nowhere', 'content of the file', other);
+    s3.contents.set('nowhere', 'content of the file');
+    s3.stored.add('nowhere');
 
-    const job = await start({ source: 'local:local-1', items: [file('nowhere')], deleteSource: true });
+    const source = from === 'S3' ? 's3:bucket' : 'local:local-1';
+    const job = await start({ source, items: [file('nowhere')], deleteSource: true });
 
     expect(job.status).toBe('completed');
     expect(await read(root, 'nowhere')).toBe('content of the file');
-  });
-
-  it('to a missing folder make a move from S3 fail, and the source stays', async () => {
-    await link('no folder/x', 'nowhere');
-    s3.stored.add('nowhere');
-
-    const job = await start({ source: 's3:bucket', items: [file('nowhere')], deleteSource: true });
-
-    expect(job.status).toBe('failed');
-    expect(job.error).not.toContain(root);
-    expect(s3.stored).toContain('nowhere');
+    expect(await isLink('nowhere')).toBe(false);
   });
 
   it('that lead in a circle fail, and the source stays', async () => {
@@ -830,7 +827,10 @@ describe('links at the destination of a transfer', () => {
   });
 });
 
-it('S3 names that are the same name on a PVC do not replace each other in a move', async () => {
+it.each([
+  ['move', true],
+  ['copy', false],
+])('S3 names that are the same name on a PVC do not replace each other in a %s', async (_kind, deleteSource) => {
   s3.reset(['x/a/f', 'x/a//f']);
   s3.contents.set('x/a/f', 'one').set('x/a//f', 'two');
 
@@ -838,11 +838,14 @@ it('S3 names that are the same name on a PVC do not replace each other in a move
     source: 's3:bucket',
     destination: 'local:local-0',
     items: [folder('x')],
-    deleteSource: true,
+    deleteSource,
   });
 
   expect(job).toMatchObject({ completedFiles: 1, failedFiles: 1 });
-  expect([await read(root, 'x/a/f'), ...s3.contents.values()].sort()).toEqual(['one', 'two']);
+  expect(job.error).toMatch(/it would replace another file of this transfer/);
+  if (deleteSource) {
+    expect([await read(root, 'x/a/f'), ...s3.contents.values()].sort()).toEqual(['one', 'two']);
+  }
 });
 
 it('says that a missing file was not found, without its place on the server', async () => {

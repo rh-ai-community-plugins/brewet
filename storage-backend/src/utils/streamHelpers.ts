@@ -139,10 +139,11 @@ export function multipartSettings(maxBytes?: number): { partSize: number; queueS
   return { partSize, queueSize };
 }
 
+/** @returns The ETag */
 export async function uploadWithCleanup(
   upload: Upload,
   onProgress?: (loaded: number) => void,
-): Promise<void> {
+): Promise<string | undefined> {
   const handler = onProgress
     ? (progress: { loaded?: number }) => {
         if (progress.loaded !== undefined) onProgress(progress.loaded);
@@ -154,7 +155,7 @@ export async function uploadWithCleanup(
   }
 
   try {
-    await upload.done();
+    return (await upload.done())?.ETag;
   } catch (err) {
     // The SDK gives up its parts when one fails, but not when completing the upload fails, nor
     // when giving them up fails once. Without an unfinished upload this does nothing.

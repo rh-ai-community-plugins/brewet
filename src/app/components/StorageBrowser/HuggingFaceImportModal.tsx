@@ -27,8 +27,9 @@ import {
   PendingIcon,
 } from '@patternfly/react-icons';
 import { storageService } from '~/app/services/storageService';
-import { apiClient } from '~/app/services/apiClient';
 import { formatBytes } from '~/app/utils/format';
+import { transferEmitter } from '~/app/utils/emitter';
+import { buildTransferPath, watchTransfer } from '~/app/utils/transferUtils';
 import type { StorageLocation, TransferProgress, TransferFileJob } from '~/app/types/storage';
 
 const MODEL_ID_REGEX = /^[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/;
@@ -130,15 +131,8 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const [isCleanupIncomplete, setIsCleanupIncomplete] = useState(false);
   const mountedRef = useRef(true);
-
-  const cleanupEventSource = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-    }
-  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -155,9 +149,8 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   useEffect(() => {
     return () => {
       mountedRef.current = false;
-      cleanupEventSource();
     };
-  }, [cleanupEventSource]);
+  }, []);
 
   const handleSubmit = async () => {
     setModelIdError(null);
@@ -190,7 +183,6 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
         destinationType: location.type === 's3' ? 's3' : 'local',
         bucketName: location.type === 's3' ? location.id : undefined,
         localLocationId: location.type === 'pvc' ? location.id : undefined,
-        localPath: currentPath || undefined,
         hfToken: hfToken || undefined,
         prefix: fullPrefix,
         excludeExtensions: parsedExclude.length > 0 ? parsedExclude : undefined,
@@ -210,33 +202,29 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
         files: [],
       });
 
-      const ssePath = result.sseUrl.replace(/^\/api/, '');
-      const sseUrl = apiClient.getDownloadUrl(namespace, ssePath);
-      const es = new EventSource(sseUrl);
-      eventSourceRef.current = es;
-
-      es.addEventListener('progress', (event) => {
-        try {
-          const data = JSON.parse(event.data) as TransferProgress;
-          setProgress(data);
-
-          if (data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled') {
-            es.close();
-            eventSourceRef.current = null;
-            if (data.status === 'completed') {
-              onComplete();
-            }
+      // Goes on when the modal is closed, so that the file list is refreshed
+      watchTransfer(namespace, result, {
+        onProgress: (data) => {
+          if (mountedRef.current) {
+            setError(null);
+            setProgress(data);
           }
-        } catch {
-          // ignore parse errors from keep-alive comments
-        }
+          if (data.status === 'completed') {
+            transferEmitter.emit('transfer:completed', {
+              jobId: data.jobId,
+              destination: buildTransferPath(location, currentPath),
+            });
+            if (mountedRef.current) onComplete();
+          } else if (data.status === 'failed' || data.status === 'cancelled') {
+            transferEmitter.emit(data.status === 'failed' ? 'transfer:failed' : 'transfer:cancelled', {
+              jobId: data.jobId,
+            });
+          }
+        },
+        onConnectionLost: () => {
+          if (mountedRef.current) setError('Progress connection lost. The import continues in the background.');
+        },
       });
-
-      es.onerror = () => {
-        es.close();
-        eventSourceRef.current = null;
-        setError('Progress connection lost. The import continues in the background.');
-      };
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to start import.');
     } finally {
@@ -259,18 +247,25 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   const handleDeleteCancelledFiles = useCallback(async () => {
     if (!jobId) return;
     setIsCleaning(true);
+    setIsCleanupIncomplete(false);
+    let isComplete = false;
     try {
-      await storageService.cleanupTransfer(namespace, jobId);
+      const result = await storageService.cleanupTransfer(namespace, jobId);
+      isComplete = (result.remaining ?? result.errors) === 0;
     } catch {
-      // best effort
-    } finally {
-      if (mountedRef.current) setIsCleaning(false);
+      // Told below
     }
-    onClose();
+    transferEmitter.emit('transfer:cancelled', { jobId });
+    if (!mountedRef.current) return;
+    setIsCleaning(false);
+    if (isComplete) onClose();
+    else setIsCleanupIncomplete(true);
   }, [namespace, jobId, onClose]);
 
   const isImporting = jobId !== null;
   const isFinished = progress?.status === 'completed' || progress?.status === 'failed' || progress?.status === 'cancelled';
+
+  const replacedFiles = (progress?.files ?? []).filter((f) => f.result === 'replaced').length;
 
   const progressPercent =
     progress?.totalFiles && progress.totalFiles > 0
@@ -280,10 +275,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
   return (
     <Modal
       isOpen
-      onClose={() => {
-        cleanupEventSource();
-        onClose();
-      }}
+      onClose={onClose}
       aria-label="Import from HuggingFace"
       variant="medium"
     >
@@ -356,7 +348,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
 
             <Content component="small">
               Files will be imported into <strong>{location.name}</strong>
-              {currentPath ? ` / ${currentPath}` : ''}.
+              {currentPath ? ` / ${currentPath}` : ''}. Files that already exist there are replaced.
             </Content>
 
             {error && (
@@ -430,7 +422,23 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
 
             {progress?.status === 'cancelled' && (
               <Alert variant="warning" title="Import cancelled" isInline className="pf-v6-u-mt-md">
-                {progress.completedFiles} of {progress.totalFiles} files have already been downloaded. You can keep or delete them.
+                <p>
+                  {progress.completedFiles} of {progress.totalFiles} files have already been downloaded. You can keep or delete them.
+                </p>
+                {!progress.cleanupKeepsMovedFiles ? (
+                  <p>
+                    This project runs an older storage backend: deleting also removes files that replaced an earlier
+                    version.
+                  </p>
+                ) : (
+                  replacedFiles > 0 && (
+                    <p>
+                      {replacedFiles} of them replaced an existing file and will not be deleted. The earlier version
+                      cannot be restored.
+                    </p>
+                  )
+                )}
+                {isCleanupIncomplete && <p>Some files could not be deleted and may still be there.</p>}
               </Alert>
             )}
           </div>
@@ -455,10 +463,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
           <>
             <Button
               variant="primary"
-              onClick={() => {
-                cleanupEventSource();
-                onComplete();
-              }}
+              onClick={onComplete}
             >
               Keep Files
             </Button>
@@ -485,10 +490,7 @@ const HuggingFaceImportModal: React.FC<HuggingFaceImportModalProps> = ({
             )}
             <Button
               variant={isFinished ? 'primary' : 'link'}
-              onClick={() => {
-                cleanupEventSource();
-                onClose();
-              }}
+              onClick={onClose}
             >
               {isFinished ? 'Close' : 'Close (Import continues in background)'}
             </Button>
