@@ -27,6 +27,7 @@ import { HelperText, HelperTextItem } from '@patternfly/react-core';
 import { InfoIcon } from '@patternfly/react-icons';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerRequired } from '~/app/components/ContainerRequired';
+import { LoadError } from '~/app/components/LoadError';
 import { NoProxyHelperText } from '~/app/components/NoProxyHelperText';
 import { ProxyAddressError } from '~/app/components/ProxyAddressError';
 import { storageService } from '~/app/services/storageService';
@@ -37,7 +38,7 @@ import type { S3Settings, HuggingFaceSettings, ProxySettings, FileExtensionSetti
 type TabKey = 's3' | 'huggingface' | 'proxy' | 'transfers' | 'pagination' | 'filetypes';
 
 const S3Tab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: settings, setData: setSettings, loading, alert, setAlert, mountedRef } =
+  const { data: settings, setData: setSettings, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<S3Settings>(
       (ns, signal) => storageService.getS3Settings(ns, signal),
       namespace, {}, 'Failed to load S3 settings',
@@ -88,6 +89,7 @@ const S3Tab: React.FC<{ namespace: string }> = ({ namespace }) => {
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading S3 settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   return (
     <Form>
@@ -149,7 +151,7 @@ const S3Tab: React.FC<{ namespace: string }> = ({ namespace }) => {
 };
 
 const HuggingFaceTab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: settings, setData: setSettings, loading, alert, setAlert, mountedRef } =
+  const { data: settings, setData: setSettings, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<HuggingFaceSettings>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
@@ -202,6 +204,7 @@ const HuggingFaceTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading HuggingFace settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   return (
     <Form>
@@ -244,7 +247,7 @@ const HuggingFaceTab: React.FC<{ namespace: string }> = ({ namespace }) => {
 };
 
 const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: settings, setData: setSettings, loading, alert, setAlert, mountedRef } =
+  const { data: settings, setData: setSettings, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<ProxySettings>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
@@ -310,6 +313,7 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading proxy settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   const isValid = isValidProxy(settings.httpProxy) && isValidProxy(settings.httpsProxy);
 
@@ -370,7 +374,7 @@ const ProxyTab: React.FC<{ namespace: string }> = ({ namespace }) => {
 };
 
 const TransferControlsTab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: value, setData: setValue, loading, alert, setAlert, mountedRef } =
+  const { data: value, setData: setValue, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<number>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
@@ -403,6 +407,7 @@ const TransferControlsTab: React.FC<{ namespace: string }> = ({ namespace }) => 
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading transfer settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   return (
     <Form>
@@ -441,7 +446,7 @@ const TransferControlsTab: React.FC<{ namespace: string }> = ({ namespace }) => 
 };
 
 const PaginationTab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: value, setData: setValue, loading, alert, setAlert, mountedRef } =
+  const { data: value, setData: setValue, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<number>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
@@ -474,6 +479,7 @@ const PaginationTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading pagination settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   return (
     <Form>
@@ -510,7 +516,7 @@ const DEFAULT_ALLOWED = '.safetensors, .bin, .pt, .pth, .onnx, .gguf, .h5, .csv,
 const DEFAULT_BLOCKED = '.exe, .dll, .so, .dylib, .sh, .bat, .cmd, .com, .js, .ts, .rb, .pl, .php, .sys, .drv';
 
 const FileTypesTab: React.FC<{ namespace: string }> = ({ namespace }) => {
-  const { data: settings, setData: setSettings, loading, alert, setAlert, mountedRef } =
+  const { data: settings, setData: setSettings, loading, loadError, reload, alert, setAlert, mountedRef } =
     useSettingsTab<FileExtensionSettings>(
       async (ns, signal) => {
         const s = await storageService.readSettingsSecret(ns, signal);
@@ -558,6 +564,7 @@ const FileTypesTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   if (loading) {
     return <Bullseye><Spinner aria-label="Loading file type settings" /></Bullseye>;
   }
+  if (loadError) return <LoadError {...loadError} onRetry={reload} />;
 
   return (
     <Form>
@@ -632,14 +639,14 @@ const FileTypesTab: React.FC<{ namespace: string }> = ({ namespace }) => {
   );
 };
 
-const SettingsContent: React.FC = () => {
+const SettingsContent: React.FC<{ activeTab: TabKey; setActiveTab: (tab: TabKey) => void }> = ({ activeTab, setActiveTab }) => {
   const { selectedProject } = useBrewetContext();
-  const [activeTab, setActiveTab] = useState<TabKey>('s3');
 
   if (!selectedProject) return null;
 
   return (
     <Tabs
+      key={selectedProject}
       activeKey={activeTab}
       onSelect={(_e, key) => setActiveTab(key as TabKey)}
       aria-label="Settings tabs"
@@ -678,12 +685,15 @@ const SettingsContent: React.FC = () => {
   );
 };
 
-const SettingsPage: React.FC = () => (
-  <PageSection padding={{ default: 'noPadding' }} className="pf-v6-u-px-lg pf-v6-u-pb-md">
-    <ContainerRequired>
-      <SettingsContent />
-    </ContainerRequired>
-  </PageSection>
-);
+const SettingsPage: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<TabKey>('s3');
+  return (
+    <PageSection padding={{ default: 'noPadding' }} className="pf-v6-u-px-lg pf-v6-u-pb-md">
+      <ContainerRequired>
+        <SettingsContent activeTab={activeTab} setActiveTab={setActiveTab} />
+      </ContainerRequired>
+    </PageSection>
+  );
+};
 
 export default SettingsPage;

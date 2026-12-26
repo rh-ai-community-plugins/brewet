@@ -1,6 +1,8 @@
 import { apiClient } from '~/app/services/apiClient';
 import { base64Encode } from '~/app/utils/encoding';
-import { buildSettingsSecret, SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
+import { base64Decode } from '~/app/utils/encoding';
+import { updateSettingsSecret } from '~/app/utils/k8sApi';
+import { SETTINGS_SECRET_NAME } from '~/app/utils/k8sResources';
 import type { ContainerSettings } from '~/app/types/k8s';
 import type {
   StorageLocation,
@@ -101,6 +103,7 @@ class StorageService {
   private locationsCache: LocationsResult | null = null;
   private cacheNamespace: string | null = null;
 
+  /** Rejects if a request failed and there is nothing to show. If there is, `error` tells about it. */
   async getLocations(namespace: string, signal?: AbortSignal): Promise<LocationsResult> {
     if (this.locationsCache && this.cacheNamespace === namespace) {
       return this.locationsCache;
@@ -110,6 +113,8 @@ class StorageService {
       apiClient.get<BucketsList>(namespace, '/buckets', signal),
       apiClient.get<{ locations: LocalStorageLocation[] }>(namespace, '/local/locations', signal),
     ]);
+
+    if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
 
     const locations: StorageLocation[] = [];
     let s3Connected = false;
@@ -139,6 +144,13 @@ class StorageService {
           error: loc.error,
         });
       }
+    }
+
+    const failure = [bucketsResult, localResult].find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failure) {
+      if (locations.length === 0 && !s3Connected) throw failure.reason;
+      const error = failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
+      return { locations, s3Connected, error };
     }
 
     const result: LocationsResult = { locations, s3Connected };
@@ -233,8 +245,10 @@ class StorageService {
     file: File,
     signal?: AbortSignal,
     onWaiting?: (isWaiting: boolean) => void,
+    uploadId?: string,
   ): Promise<Response> {
-    const encodedPath = base64Encode(path);
+    const query = uploadId ? `?uploadId=${encodeURIComponent(uploadId)}` : '';
+    const encodedPath = `${base64Encode(path)}${query}`;
     if (location.type === 's3') {
       return apiClient.uploadFile(
         namespace,
@@ -251,6 +265,24 @@ class StorageService {
       signal,
       onWaiting,
     );
+  }
+
+  /**
+   * Cancels an upload whose request was aborted.
+   *
+   * @returns whether the file was stored before that, or `null` if the storage does not know
+   */
+  async cancelUpload(
+    namespace: string,
+    uploadId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean | null> {
+    const { stored } = await apiClient.delete<{ stored: boolean | null }>(
+      namespace,
+      `/uploads/${encodeURIComponent(uploadId)}`,
+      signal,
+    );
+    return stored;
   }
 
   async downloadFile(
@@ -493,7 +525,7 @@ class StorageService {
     if (!res.ok) throw new Error(`Failed to read settings: ${res.status}`);
     const secret = await res.json();
     const data: Record<string, string> = secret.data ?? {};
-    const decode = (v: string) => atob(v);
+    const decode = base64Decode;
     const settings: ContainerSettings = {};
     if (data.HF_TOKEN) settings.hfToken = decode(data.HF_TOKEN);
     if (data.HTTP_PROXY) settings.httpProxy = decode(data.HTTP_PROXY);
@@ -521,53 +553,7 @@ class StorageService {
     stringData: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<void> {
-    const ns = encodeURIComponent(namespace);
-    const current = await this.readSettingsSecret(namespace, signal);
-    const merged: ContainerSettings = { ...current };
-    if ('HF_TOKEN' in stringData) merged.hfToken = stringData.HF_TOKEN;
-    if ('HTTP_PROXY' in stringData) merged.httpProxy = stringData.HTTP_PROXY;
-    if ('HTTPS_PROXY' in stringData) merged.httpsProxy = stringData.HTTPS_PROXY;
-    if ('NO_PROXY' in stringData) merged.noProxy = stringData.NO_PROXY;
-    if ('MAX_CONCURRENT_TRANSFERS' in stringData) {
-      merged.maxConcurrentTransfers = parseInt(stringData.MAX_CONCURRENT_TRANSFERS, 10);
-    }
-    if ('MAX_FILES_PER_PAGE' in stringData) {
-      merged.maxFilesPerPage = parseInt(stringData.MAX_FILES_PER_PAGE, 10);
-    }
-    if ('ALLOWED_FILE_EXTENSIONS' in stringData) {
-      merged.allowedFileExtensions = stringData.ALLOWED_FILE_EXTENSIONS;
-    }
-    if ('BLOCKED_FILE_EXTENSIONS' in stringData) {
-      merged.blockedFileExtensions = stringData.BLOCKED_FILE_EXTENSIONS;
-    }
-    const body = buildSettingsSecret(namespace, merged);
-    const url = `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`;
-    const res = await fetch(url, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (res.status === 404) {
-      const createRes = await fetch(
-        `/api/k8s/api/v1/namespaces/${ns}/secrets`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          signal,
-        },
-      );
-      if (!createRes.ok) {
-        const text = await createRes.text().catch(() => '');
-        throw new Error(`Failed to create settings secret: ${createRes.status} ${text}`);
-      }
-      return;
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Failed to save settings: ${res.status} ${text}`);
-    }
+    await updateSettingsSecret(namespace, stringData, signal);
   }
 }
 

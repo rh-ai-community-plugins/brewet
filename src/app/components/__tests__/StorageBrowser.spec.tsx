@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StorageBrowser from '../StorageBrowser/StorageBrowser';
+import { uploadQueue } from '../StorageBrowser/uploadQueue';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { storageService } from '~/app/services/storageService';
 import { transferEmitter } from '~/app/utils/emitter';
@@ -88,6 +89,9 @@ describe('StorageBrowser', () => {
     jest.resetAllMocks();
     mockNavigate.mockClear();
   });
+
+  // The list of uploads outlives the component
+  afterEach(() => act(() => uploadQueue.clear()));
 
   describe('Location selector', () => {
     it('should show "Select location..." when no location selected', async () => {
@@ -370,6 +374,37 @@ describe('StorageBrowser', () => {
       });
     });
 
+    const failed = () => Promise.reject(new Error('Too many requests'));
+    const none = () => Promise.resolve({ locations: [], s3Connected: false });
+    it.each([
+      ['another folder', { locationId: 'my-bucket', path: 'b3RoZXIv' }, undefined],
+      ['the list of locations', {}, undefined],
+      ['a list of locations that fails', { locationId: 'my-bucket' }, failed],
+      ['an empty list of locations', { locationId: 'my-bucket' }, none],
+    ])('should show uploads in progress again after Back opens %s', async (_label, params, getLocations) => {
+      setupMocks({ locationId: 'my-bucket' });
+      let finish: () => void = () => {};
+      mockStorageService.uploadFile.mockImplementation(
+        () => new Promise((resolve) => { finish = () => resolve({} as Response); }),
+      );
+      const { unmount } = render(<StorageBrowser />);
+      await userEvent.click(await screen.findByText('Upload'));
+      const file = new File(['test'], 'test-file.txt');
+      const dataTransfer = { files: [file], items: [{ kind: 'file', getAsFile: () => file }], types: ['Files'] };
+      fireEvent.drop(screen.getByText(/Drag and drop/), { dataTransfer });
+      await screen.findByText('0 of 1 files uploaded');
+
+      unmount();
+      setupMocks(params);
+      if (getLocations) mockStorageService.getLocations.mockImplementation(getLocations);
+      render(<StorageBrowser />);
+
+      expect(await screen.findByText('0 of 1 files uploaded')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Cancel Upload' })).toBeInTheDocument();
+      await act(async () => finish());
+      expect(await screen.findByText('1 of 1 files uploaded')).toBeInTheDocument();
+    });
+
     it('should show why a file failed and carry on with the others', async () => {
       setupMocks({ locationId: 'my-bucket' });
       const reason = 'File too large: the maximum upload size is 20.00 GB';
@@ -436,6 +471,39 @@ describe('StorageBrowser', () => {
         expect(screen.getByText('S3 connected — no buckets yet')).toBeInTheDocument();
       });
       expect(screen.getByText('Go to Storage Management')).toBeInTheDocument();
+    });
+
+    it('should show an error with a retry when the request failed', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      mockStorageService.getLocations.mockRejectedValue(new Error('Too many requests'));
+      render(<StorageBrowser />);
+
+      expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+      expect(screen.queryByText('No storage locations found')).not.toBeInTheDocument();
+
+      mockStorageService.refreshLocations.mockRejectedValueOnce(new Error('Still too many'));
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Still too many')).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Retry' })).toHaveFocus());
+
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('readme.txt')).toBeInTheDocument();
+      expect(screen.queryByText('Still too many')).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('region', { name: 'Files' })).toHaveFocus());
+    });
+
+    it('should show the locations it has, and why others are missing', async () => {
+      setupMocks({ locationId: 'my-bucket' });
+      mockStorageService.getLocations.mockResolvedValue({
+        locations: mockLocations,
+        s3Connected: true,
+        error: 'Too many requests',
+      });
+      render(<StorageBrowser />);
+
+      expect(await screen.findByText('readme.txt')).toBeInTheDocument();
+      expect(screen.getByText('Too many requests')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     });
   });
 

@@ -94,6 +94,8 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 ![wizard-create.png](img/wizard-create.png)
 
+If the setup fails, what it created is removed again, and the message tells the reason. You can then click **Create** again. Objects that were in the project before are never replaced or deleted: a Secret, Service or NetworkPolicy left by an earlier Brewet setup is used again (values you enter in the wizard are added to that Secret), and the setup stops with a message if an object with the same name does not fit. The message has the `oc delete` command for objects that must be removed by hand. Nothing is removed if someone else has set up Brewet in the project in the meantime.
+
 ### Starting and stopping
 
 - **Start Brewet** — Scales the deployment to one replica. The status changes to "Starting" and then "Running" once the pod is ready.
@@ -101,11 +103,26 @@ Click **Create** to deploy the storage backend. A status modal shows the resourc
 
 ### Editing configuration
 
-Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration.
+Click the pencil icon to reopen the wizard in edit mode. You can change the Data Connection, PVC mounts, and optional settings. The wizard is pre-populated with the current configuration. It also tells if a Secret or Data Connection that the storage backend reads no longer exists; saving removes it from the configuration.
+
+Saving writes the values you changed, and the storage backend image of the installed plugin version. Everything else in the Deployment and in the settings Secret is kept, also what you added by hand: environment variables such as `MAX_FILE_SIZE_GB`, resources, node selectors, tolerations, labels, volumes or sidecar containers. An image that you set by hand is replaced. PVCs that you mounted by hand appear as selected only if their mount path is listed in `LOCAL_STORAGE_PATHS`; the others stay mounted. If a PVC is mounted at more than one of these paths, only the first one can be changed here, and deselecting the PVC removes them all. A stopped Brewet stays stopped. When you start it, it gets as many replicas as before the stop.
+
+If the current configuration cannot be read, the wizard shows the error and a **Retry** link instead of the form. If saving restarts the storage backend, the last step warns you: it is not available for a moment, and running transfers stop. If the Deployment is paused, it tells that the new version starts only once you resume it. If saving fails, a message on the last step tells what was saved. Click **Save** again once the cause is solved.
 
 ### Updating the storage backend
 
-Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. The storage backend restarts with the version that belongs to the plugin; running transfers are interrupted, so wait for them to finish first.
+Each project keeps the storage backend version it was set up with, also after the Brewet plugin itself is updated. To update it, click the pencil icon, check the configuration and click **Save**. No value has to be entered again. The storage backend restarts with the version that belongs to the plugin (a stopped one, when you start it); running transfers are interrupted, so wait for them to finish first.
+
+If the storage backend mounts PVCs, its old pod ends before the new one starts, because many PVCs can only be used by one node at a time. For this, saving sets the update strategy of the Deployment to `Recreate`, also if it has more than one replica. An update strategy that you chose yourself is kept: if the update then does not end, stop and start Brewet.
+
+Brewet is shown as **Starting** until the new version runs, and as **Error** if it does not start. To check which version runs, list the pods with their images:
+
+```bash
+oc get pods -n <project> -l app=brewet-storage-backend \
+  -o 'custom-columns=NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[*].image'
+```
+
+There must be only pods with the image of the installed plugin version. If not, see the reason in `oc describe pod -n <project> -l app=brewet-storage-backend`.
 
 ### Deleting Brewet
 
@@ -150,15 +167,19 @@ Each file shows its upload status:
 - **Uploading** — Transfer in progress
 - **Done** — Upload completed successfully
 - **Error** — Upload failed; the reason is shown below the file, and the other files are still uploaded
-- **Cancelled** — Upload was cancelled by the user
+- **Cancelled** — Upload was cancelled by the user. The text below the file says whether it was stored (see below)
+
+Files are uploaded one after the other. Files that you add during an upload are put at the end of the list. If the list already contains a file with the same name and folder that is not uploaded yet, the second one is not uploaded, and the window says so.
+
+With more than 100 files, the window shows 100 of them, with the failed ones first. Click **Show more** below the list to see more.
 
 If the server is busy, the window says that it is waiting, and the upload continues by itself.
 
-A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
+A file is stored completely or not at all. The storage backend refuses files over 20 GB, for both S3 and PVC locations, or over the value (in whole GB) of its `MAX_FILE_SIZE_GB` environment variable. To change it, set this variable in the `brewet-storage-backend` Deployment of the project, for example with `oc set env deployment/brewet-storage-backend MAX_FILE_SIZE_GB=50`. This is not a size that uploads from the browser are sure to reach: other components between the browser and the storage backend can have lower size or time limits. An upload to a PVC never replaces a file that already has the same name.
 
 While a file is being uploaded to a PVC, it is kept in the destination folder under a hidden name (`.brewet-upload-<id>.tmp`). If the storage backend is stopped at that moment, this file stays there. It appears in the file listing after an hour and can be deleted.
 
-Click **Cancel Upload** to abort all remaining uploads. The modal cannot be closed while uploads are active. When you close the modal after uploads finish, the file listing refreshes automatically.
+Click **Cancel Upload** to abort all remaining uploads. The file in progress may already have been received completely; the window then says "Stored before the upload was cancelled". It says "it may have been stored" if it cannot be sure: for example if the storage does not answer in time or answers with an error, or if the project's storage backend is older than the plugin. Check the file listing then. To cancel a single file, click the **X** next to it. The modal cannot be closed while uploads are active. If you go back in the browser, the uploads go on, and the modal opens again with them in the Storage Browser. If you close or reload the browser page, they end; the browser asks before. When you close the modal after uploads finish, the file listing refreshes automatically. It also refreshes when all uploads have ended or were cancelled.
 
 ![upload.png](img/upload.png)
 

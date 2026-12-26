@@ -119,6 +119,44 @@ describe('StorageManagementPage', () => {
     });
   });
 
+  it('should load again on retry', async () => {
+    mockStorageService.getLocations.mockRejectedValueOnce(new Error('Network error'));
+    render(<StorageManagementPage />);
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByText('bucket-1')).toBeInTheDocument();
+    expect(screen.queryByText('Network error')).not.toBeInTheDocument();
+  });
+
+  it('should show the locations it has, and why others are missing', async () => {
+    mockStorageService.getLocations.mockResolvedValue({
+      locations: mockLocations,
+      s3Connected: true,
+      error: 'Too many requests',
+    });
+    render(<StorageManagementPage />);
+
+    expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+    expect(screen.getByText('bucket-1')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByText('Too many requests')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toHaveFocus());
+  });
+
+  it('should allow to create the first bucket when the PVCs cannot be loaded', async () => {
+    mockStorageService.getLocations.mockResolvedValue({
+      locations: [],
+      s3Connected: true,
+      error: 'Too many requests',
+    });
+    render(<StorageManagementPage />);
+
+    expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create Bucket' })).toBeEnabled();
+  });
+
   it('should show delete button only for S3 locations', async () => {
     render(<StorageManagementPage />);
     await waitFor(() => {

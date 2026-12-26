@@ -1,4 +1,4 @@
-import { buildDeployment, buildService, buildNetworkPolicy, buildSettingsSecret, defaultMountPath, validateMountPath, SETTINGS_SECRET_NAME } from '../k8sResources';
+import { buildDeployment, buildService, buildNetworkPolicy, buildSettingsSecret, defaultMountPath, findMountPathErrors, validateMountPath, SETTINGS_SECRET_NAME } from '../k8sResources';
 import { ContainerConfig } from '~/app/types/k8s';
 
 describe('k8sResources', () => {
@@ -88,6 +88,22 @@ describe('k8sResources', () => {
     });
   });
 
+  describe('volume names', () => {
+    it('should be valid and unique for any PVC names, and stay as they were for ordinary ones', () => {
+      const long = 'x'.repeat(59);
+      const pvcNames = ['models', 'a.b', 'a-b', 'a-b-2', `${long}-1`, `${long}-2`, `${'y'.repeat(58)}.z`, `${'z.'.repeat(120)}z`];
+      const pvcMounts = pvcNames.map((name, i) => ({ pvc: { metadata: { name, namespace: 'ns' } }, mountPath: `/m${i}` }));
+      const { volumes, containers } = buildDeployment('ns', { dataConnection: null, pvcMounts }).spec.template.spec;
+
+      const names = volumes.map(({ name }) => name);
+      for (const name of names) expect(name).toMatch(/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/);
+      expect(new Set(names).size).toBe(names.length);
+      expect(names[0]).toBe('pvc-models');
+      expect(volumes.map((volume) => volume.persistentVolumeClaim.claimName)).toEqual(pvcNames);
+      expect(containers[0].volumeMounts.map(({ name }) => name)).toEqual(names);
+    });
+  });
+
   describe('buildService', () => {
     it('should build a ClusterIP service on port 8888', () => {
       const service = buildService('test-ns');
@@ -117,6 +133,16 @@ describe('k8sResources', () => {
   describe('defaultMountPath', () => {
     it('should return the default mount path for a PVC', () => {
       expect(defaultMountPath('my-pvc')).toBe('/opt/app-root/src/my-pvc');
+    });
+  });
+
+  describe('findMountPathErrors', () => {
+    it('should check changed paths only, but find any path that is used twice', () => {
+      const mount = (name: string, mountPath: string) => ({ pvc: { metadata: { name, namespace: 'ns' } }, mountPath });
+      const kept = [mount('a', '/a b'), mount('a', '/c')];
+      expect(findMountPathErrors(kept, kept)).toEqual({});
+      expect(findMountPathErrors([mount('a', '/a c'), kept[1]], kept)).toEqual({ a: 'Path contains invalid characters' });
+      expect(findMountPathErrors([mount('a', '/c'), kept[1]], kept)).toEqual({ a: 'Duplicate mount path' });
     });
   });
 

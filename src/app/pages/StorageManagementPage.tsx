@@ -34,6 +34,7 @@ import { CloudIcon, FolderIcon, SyncIcon, TrashIcon, PlusCircleIcon } from '@pat
 import { useNavigate } from 'react-router-dom';
 import { useBrewetContext } from '~/app/context/BrewetContext';
 import { ContainerRequired } from '~/app/components/ContainerRequired';
+import { useRetryFocus } from '~/app/hooks/useRetryFocus';
 import { storageService } from '~/app/services/storageService';
 import type { StorageLocation } from '~/app/types/storage';
 
@@ -61,6 +62,8 @@ const StorageManagementContent: React.FC = () => {
   const [s3Connected, setS3Connected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /** Why some locations are missing from the table. */
+  const [partialError, setPartialError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -95,6 +98,7 @@ const StorageManagementContent: React.FC = () => {
         if (activeProjectRef.current !== project) return;
         setLocations(result.locations);
         setS3Connected(result.s3Connected);
+        setPartialError(result.error ?? null);
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         if (activeProjectRef.current !== project) return;
@@ -114,6 +118,11 @@ const StorageManagementContent: React.FC = () => {
     loadData(false, controller.signal);
     return () => controller.abort();
   }, [loadData]);
+
+  const refreshButtonRef = useRef<HTMLButtonElement>(null);
+  // After an error there is no table that could stay on the screen meanwhile
+  const reload = useCallback(() => loadData(!error), [loadData, error]);
+  const { retryButtonRef, handleRetry } = useRetryFocus(reload, refreshButtonRef);
 
   const s3BucketNames = useMemo(
     () => locations.filter((l) => l.type === 's3').map((l) => l.name),
@@ -211,7 +220,16 @@ const StorageManagementContent: React.FC = () => {
 
   if (error) {
     return (
-      <Alert variant="danger" title="Error loading storage locations" isInline>
+      <Alert
+        variant="danger"
+        title="Error loading storage locations"
+        isInline
+        actionLinks={
+          <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
+            Retry
+          </Button>
+        }
+      >
         {error}
       </Alert>
     );
@@ -219,6 +237,20 @@ const StorageManagementContent: React.FC = () => {
 
   return (
     <>
+      {partialError && (
+        <Alert
+          variant="danger"
+          title="Could not load all storage locations"
+          isInline
+          actionLinks={
+            <Button ref={retryButtonRef} variant="link" isInline onClick={handleRetry}>
+              Retry
+            </Button>
+          }
+        >
+          {partialError}
+        </Alert>
+      )}
       <Toolbar>
         <ToolbarContent>
           <ToolbarItem>
@@ -244,6 +276,7 @@ const StorageManagementContent: React.FC = () => {
           </ToolbarItem>
           <ToolbarItem>
             <Button
+              ref={refreshButtonRef}
               variant="plain"
               icon={<SyncIcon />}
               onClick={() => loadData(true)}

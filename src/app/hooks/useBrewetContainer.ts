@@ -1,39 +1,90 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { useBrewetContext } from '~/app/context/BrewetContext';
-import { ContainerConfig } from '~/app/types/k8s';
+import { ContainerConfig, ContainerUpdate, CreateResourceResult, Deployment } from '~/app/types/k8s';
+import { findStorageContainer, startsNewPod, updateDeployment } from '~/app/utils/deploymentUpdate';
 import {
-  buildDeployment,
-  buildService,
-  buildNetworkPolicy,
-  buildSettingsSecret,
-  DEPLOYMENT_NAME,
-  SETTINGS_SECRET_NAME,
-} from '~/app/utils/k8sResources';
+  deleteResource,
+  findMissingSecrets,
+  K8sError,
+  readResource,
+  replaceResource,
+  UnclearWriteError,
+  updateSettingsSecret,
+  writeResource,
+} from '~/app/utils/k8sApi';
+import { DEPLOYMENT_NAME, SETTINGS_SECRET_NAME, settingsToStringData } from '~/app/utils/k8sResources';
+import { setUpContainer } from '~/app/utils/setupContainer';
 
 const BFF_BASE = process.env.BFF_BASE_URL || '/brewet/api';
 let bffNamespaceCache: string | null = null;
 
 async function fetchBffNamespace(): Promise<string> {
   if (bffNamespaceCache) return bffNamespaceCache;
-  try {
-    const res = await fetch(`${BFF_BASE}/config`);
-    if (res.ok) {
-      const data = await res.json();
-      if (typeof data.bffNamespace === 'string' && data.bffNamespace) {
-        bffNamespaceCache = data.bffNamespace;
-        return data.bffNamespace;
-      }
-    }
-  } catch {
-    // BFF unreachable (e.g. local dev without BFF running)
+  // Not JSON if the dashboard does not know the BFF: it then answers with its own page
+  const data = await fetch(`${BFF_BASE}/config`)
+    .then((res) => (res.ok ? res.json() : null))
+    .catch(() => null);
+  if (typeof data?.bffNamespace !== 'string' || !data.bffNamespace) {
+    throw new Error('does not answer, and without it the storage backend could not be reached. Nothing was created. Try again later, or ask your administrator');
   }
-  return 'cp-brewet';
+  bffNamespaceCache = data.bffNamespace;
+  return data.bffNamespace;
 }
 
-export interface CreateResourceResult {
-  resource: string;
-  success: boolean;
-  error?: string;
+/** How many pods to start again, if there was more than one */
+const REPLICAS_ANNOTATION = 'brewet/replicas-before-stop';
+const MAX_NOTED_REPLICAS = 99;
+
+/** One, unless the note is a sensible number: it can be edited by hand */
+const replicasFromNote = (note = ''): number => {
+  const replicas = /^\d+$/.test(note) ? Number(note) : 1;
+  return replicas >= 1 && replicas <= MAX_NOTED_REPLICAS ? replicas : 1;
+};
+
+/** Writes the edited values into the objects of the cluster, and leaves all others in them alone */
+async function saveContainer(project: string, update: ContainerUpdate): Promise<CreateResourceResult[]> {
+  const ns = encodeURIComponent(project);
+  const deployUrl = `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`;
+  const results: CreateResourceResult[] = [];
+  let resource = 'Deployment';
+  try {
+    // Tried before the first write, so that a Deployment that cannot be updated leaves nothing half done
+    const deployment = await readResource<Deployment>(deployUrl);
+    const envFrom = findStorageContainer(deployment.spec.template.spec.containers)?.envFrom ?? [];
+    const dataConnection = update.dataConnection?.metadata.name;
+    const missing = await findMissingSecrets(
+      project, [...envFrom, ...(dataConnection ? [{ secretRef: { name: dataConnection } }] : [])],
+    );
+    if (dataConnection && missing.includes(dataConnection)) {
+      throw new Error(`the Data Connection "${dataConnection}" no longer exists. Close this window, open it again and choose another one`);
+    }
+    const change = (current: Deployment) => updateDeployment(current, update, missing);
+    change(deployment);
+
+    // First, because the pod started by the new Deployment reads it
+    resource = 'Secret';
+    await updateSettingsSecret(project, settingsToStringData(update.settings, update.edited.settings));
+    results.push({ resource, success: true });
+
+    resource = 'Deployment';
+    const { before, after, saved } = await replaceResource<Deployment>(deployUrl, change);
+    results.push({
+      resource,
+      success: true,
+      newPod: startsNewPod(before, after),
+      isStopped: after.spec.replicas === 0,
+      generation: saved.metadata.generation,
+    });
+  } catch (err: unknown) {
+    console.error('Update operation failed:', err);
+    results.push({
+      resource,
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+      unclear: err instanceof UnclearWriteError,
+    });
+  }
+  return results;
 }
 
 export function useBrewetContainer() {
@@ -62,7 +113,7 @@ export function useBrewetContainer() {
   }, [refreshContainerStatus]);
 
   const scaleReplicas = useCallback(
-    async (replicas: number) => {
+    async (replicas: number, isNoted = false) => {
       if (!selectedProject) return;
 
       controllerRef.current?.abort();
@@ -71,21 +122,35 @@ export function useBrewetContainer() {
       setIsActioning(true);
 
       try {
-        const res = await fetch(
-          `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}/scale`,
+        const url = `/api/k8s/apis/apps/v1/namespaces/${encodeURIComponent(selectedProject)}/deployments/${DEPLOYMENT_NAME}`;
+        const scale = () => writeResource(
+          'PUT',
+          `${url}/scale`,
           {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              apiVersion: 'autoscaling/v1',
-              kind: 'Scale',
-              metadata: { name: DEPLOYMENT_NAME, namespace: selectedProject },
-              spec: { replicas },
-            }),
-            signal: controller.signal,
+            apiVersion: 'autoscaling/v1',
+            kind: 'Scale',
+            metadata: { name: DEPLOYMENT_NAME, namespace: selectedProject },
+            spec: { replicas },
           },
+          controller.signal,
         );
-        if (!res.ok) throw new Error(`Scale request failed: ${res.status}`);
+        const scaleWithNote = () => replaceResource<Deployment>(url, (current) => ({
+          ...current,
+          metadata: {
+            ...current.metadata,
+            annotations: {
+              ...current.metadata.annotations,
+              // Not if someone else has stopped it already
+              ...(current.spec.replicas && { [REPLICAS_ANNOTATION]: String(current.spec.replicas) }),
+            },
+          },
+          spec: { ...current.spec, replicas },
+        }), controller.signal).catch((err: unknown) => {
+          // The user may be allowed to scale the Deployment, but not to change it
+          if (err instanceof K8sError && err.status === 403) return scale();
+          throw err;
+        });
+        await (isNoted ? scaleWithNote() : scale());
         scheduleRefresh();
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -98,8 +163,14 @@ export function useBrewetContainer() {
     [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
   );
 
-  const startContainer = useCallback(() => scaleReplicas(1), [scaleReplicas]);
-  const stopContainer = useCallback(() => scaleReplicas(0), [scaleReplicas]);
+  const notedReplicas = containerInfo?.deployment?.metadata.annotations?.[REPLICAS_ANNOTATION];
+  const startContainer = useCallback(
+    () => scaleReplicas(replicasFromNote(notedReplicas)),
+    [scaleReplicas, notedReplicas],
+  );
+  // Also if a number was noted before, which may no longer be right
+  const isNoteNeeded = (containerInfo?.replicas ?? 0) > 1 || notedReplicas !== undefined;
+  const stopContainer = useCallback(() => scaleReplicas(0, isNoteNeeded), [scaleReplicas, isNoteNeeded]);
 
   const deleteContainer = useCallback(async (): Promise<boolean> => {
     if (!selectedProject) return false;
@@ -119,13 +190,7 @@ export function useBrewetContainer() {
 
     try {
       for (const { url } of resources) {
-        const res = await fetch(url, {
-          method: 'DELETE',
-          signal: controller.signal,
-        });
-        if (!res.ok && res.status !== 404) {
-          throw new Error(`Delete failed: ${res.status}`);
-        }
+        await deleteResource(url, controller.signal);
       }
       scheduleRefresh();
       return true;
@@ -139,175 +204,40 @@ export function useBrewetContainer() {
     }
   }, [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning]);
 
+  // Neither is cancelled when the form is closed, because that could leave them half done
   const createContainer = useCallback(
     async (config: ContainerConfig): Promise<CreateResourceResult[]> => {
       if (!selectedProject) return [];
-
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
       setIsActioning(true);
-
-      const ns = encodeURIComponent(selectedProject);
-      const results: CreateResourceResult[] = [];
-      const createdUrls: string[] = [];
-
-      const bffNamespace = await fetchBffNamespace();
-
-      const resourceSpecs = [
-        {
-          name: 'Secret',
-          createUrl: `/api/k8s/api/v1/namespaces/${ns}/secrets`,
-          deleteUrl: `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`,
-          body: buildSettingsSecret(selectedProject, config.settings),
-        },
-        {
-          name: 'Deployment',
-          createUrl: `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments`,
-          deleteUrl: `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`,
-          body: buildDeployment(selectedProject, config),
-        },
-        {
-          name: 'Service',
-          createUrl: `/api/k8s/api/v1/namespaces/${ns}/services`,
-          deleteUrl: `/api/k8s/api/v1/namespaces/${ns}/services/${DEPLOYMENT_NAME}`,
-          body: buildService(selectedProject),
-        },
-        {
-          name: 'NetworkPolicy',
-          createUrl: `/api/k8s/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies`,
-          deleteUrl: `/api/k8s/apis/networking.k8s.io/v1/namespaces/${ns}/networkpolicies/${DEPLOYMENT_NAME}-ingress`,
-          body: buildNetworkPolicy(selectedProject, bffNamespace),
-        },
-      ];
-
       try {
-        for (const { name, createUrl, deleteUrl, body } of resourceSpecs) {
-          let res = await fetch(createUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          });
-          if (res.status === 409) {
-            res = await fetch(deleteUrl, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(body),
-              signal: controller.signal,
-            });
-          }
-          if (!res.ok) {
-            const text = await res.text().catch(() => '');
-            results.push({ resource: name, success: false, error: `${res.status}: ${text}` });
-            // Rollback previously created resources (no signal — must not be cancellable)
-            for (const url of createdUrls.reverse()) {
-              await fetch(url, { method: 'DELETE' }).catch(() => {});
-            }
-            break;
-          }
-          results.push({ resource: name, success: true });
-          createdUrls.push(deleteUrl);
+        let bffNamespace: string;
+        try {
+          bffNamespace = await fetchBffNamespace();
+        } catch (err: unknown) {
+          return [{ resource: 'The Brewet service of the dashboard (BFF)', success: false, error: (err as Error).message }];
         }
-        if (results.every((r) => r.success)) {
-          scheduleRefresh();
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          results.push({ resource: 'Operation', success: false, error: 'Aborted' });
-          for (const url of [...createdUrls].reverse()) {
-            await fetch(url, { method: 'DELETE' }).catch(() => {});
-          }
-          return results;
-        }
-        console.error('Create operation failed:', err);
-        // Best-effort rollback
-        for (const url of createdUrls.reverse()) {
-          await fetch(url, { method: 'DELETE' }).catch(() => {});
-        }
-        refreshContainerStatus();
+        return await setUpContainer(selectedProject, config, bffNamespace);
       } finally {
+        refreshContainerStatus();
         setIsActioning(false);
       }
-
-      return results;
     },
-    [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
+    [selectedProject, refreshContainerStatus, setIsActioning],
   );
 
   const updateContainer = useCallback(
-    async (config: ContainerConfig): Promise<CreateResourceResult[]> => {
+    async (update: ContainerUpdate): Promise<CreateResourceResult[]> => {
       if (!selectedProject) return [];
-
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
       setIsActioning(true);
-
-      const ns = encodeURIComponent(selectedProject);
-      const results: CreateResourceResult[] = [];
-
-      const deployment = buildDeployment(selectedProject, config);
-      const settingsSecret = buildSettingsSecret(selectedProject, config.settings);
-
       try {
-        const secretRes = await fetch(
-          `/api/k8s/api/v1/namespaces/${ns}/secrets/${SETTINGS_SECRET_NAME}`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(settingsSecret),
-            signal: controller.signal,
-          },
-        );
-        if (!secretRes.ok) {
-          const text = await secretRes.text().catch(() => '');
-          results.push({ resource: 'Secret', success: false, error: `${secretRes.status}: ${text}` });
-        } else {
-          results.push({ resource: 'Secret', success: true });
-        }
-
-        if (results.every((r) => r.success)) {
-          const deployUrl = `/api/k8s/apis/apps/v1/namespaces/${ns}/deployments/${DEPLOYMENT_NAME}`;
-          const getRes = await fetch(deployUrl, { signal: controller.signal });
-          if (!getRes.ok) {
-            const text = await getRes.text().catch(() => '');
-            results.push({ resource: 'Deployment', success: false, error: `${getRes.status}: ${text}` });
-          } else {
-            const current = await getRes.json();
-            const updated = {
-              ...deployment,
-              metadata: { ...deployment.metadata, resourceVersion: current.metadata.resourceVersion as string },
-            };
-            const res = await fetch(deployUrl, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(updated),
-              signal: controller.signal,
-            });
-            if (!res.ok) {
-              const text = await res.text().catch(() => '');
-              results.push({ resource: 'Deployment', success: false, error: `${res.status}: ${text}` });
-            } else {
-              results.push({ resource: 'Deployment', success: true });
-            }
-          }
-        }
-
-        if (results.every((r) => r.success)) {
-          scheduleRefresh();
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') return results;
-        console.error('Update operation failed:', err);
-        refreshContainerStatus();
+        return await saveContainer(selectedProject, update);
       } finally {
+        // At once, because the form is closed after saving, and a timer would end with it
+        refreshContainerStatus();
         setIsActioning(false);
       }
-
-      return results;
     },
-    [selectedProject, refreshContainerStatus, scheduleRefresh, setIsActioning],
+    [selectedProject, refreshContainerStatus, setIsActioning],
   );
 
   return {

@@ -23,7 +23,8 @@ import {
 } from '../../../utils/localStorage';
 import { formatFileSize, getMaxFileSizeBytes } from '../../../utils/config';
 import { validateFileType } from '../../../utils/fileValidation';
-import { discardBody, receiveFile, sendStream } from '../../../utils/streamHelpers';
+import { cancelSignal, noteMayBeStored, uploadHooks } from '../../../utils/cancellableUploads';
+import { receiveFile, sendStream, UploadAbortedError } from '../../../utils/streamHelpers';
 
 function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   if (error instanceof SecurityError) {
@@ -37,6 +38,9 @@ function handleError(error: any, reply: FastifyReply, request: FastifyRequest) {
   }
   if (error instanceof PermissionError) {
     return reply.code(403).send({ error: 'Permission Denied', message: error.message });
+  }
+  if (error instanceof UploadAbortedError) {
+    return reply.code(499).send({ error: 'AbortError', message: 'Upload aborted by client' });
   }
   if (error instanceof StorageError) {
     if (error.message.includes('Disk full')) {
@@ -116,9 +120,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
   // Upload a file with multipart streaming
   fastify.post<{
     Params: { locationId: string; '*'?: string };
-  }>('/files/:locationId/*', {
-    onSend: (req) => discardBody(req.raw),
-  }, async (req: FastifyRequest, reply: FastifyReply) => {
+  }>('/files/:locationId/*', uploadHooks, async (req: FastifyRequest, reply: FastifyReply) => {
     const { locationId } = req.params as any;
     const encodedPath = (req.params as any)['*'] || '';
 
@@ -158,8 +160,10 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           req,
           maxSize,
           () => new StorageError(`File too large: the maximum upload size is ${formatFileSize(maxSize)}`),
+          cancelSignal(req.raw),
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof UploadAbortedError) throw error;
         return reply.code(400).send({ error: 'Bad Request', message: 'No file provided' });
       }
 
@@ -185,6 +189,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
       let published;
       try {
         await pipeline(data.file, createWriteStream(tempPath, { flags: 'wx' }));
+        noteMayBeStored(req.raw);
         published = await publishNewFile(tempPath, absolutePath);
       } finally {
         await fs.rm(tempPath, { force: true }).catch((err) => {

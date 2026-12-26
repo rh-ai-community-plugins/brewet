@@ -24,6 +24,8 @@ export interface BucketsList {
 export interface LocationsResult {
   locations: StorageLocation[];
   s3Connected: boolean;
+  /** Why some locations are missing. */
+  error?: string;
 }
 
 export interface LocalStorageLocation {

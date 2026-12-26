@@ -19,7 +19,6 @@ interface UseFileListResult {
   sortedFiles: FileInfo[];
   filesLoading: boolean;
   filesError: string | null;
-  setFilesError: React.Dispatch<React.SetStateAction<string | null>>;
   searchText: string;
   setSearchText: React.Dispatch<React.SetStateAction<string>>;
   searchMode: 'startsWith' | 'contains';
@@ -281,7 +280,6 @@ export function useFileList({
     sortedFiles,
     filesLoading,
     filesError,
-    setFilesError,
     searchText,
     setSearchText,
     searchMode,
