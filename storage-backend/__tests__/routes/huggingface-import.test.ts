@@ -166,14 +166,19 @@ describe('POST /api/objects/huggingface-import', () => {
   });
 
   it('accepts valid modelId where owner has no dots but model segment may contain dots', async () => {
-    // This tests that the regex does NOT block legitimate model names like "owner/model-v1.0"
-    // We only check the validation path here; the HF network call will fail in test, so we
-    // accept any non-400-from-validation status (the request proceeds past validation).
+    // This tests that the regex does NOT block legitimate model names like "owner/model-v1.0".
+    // Nothing is sent to Hugging Face: a real connection would stay open, and be used by the tests
+    // of other files that run in the same process.
+    const request = jest.spyOn(https, 'request').mockImplementation(() => {
+      throw new Error('No network in tests');
+    });
     const response = await app.inject({
       method: 'POST',
       url: '/api/objects/huggingface-import',
       payload: { modelId: 'valid-owner/model-v1.0', destinationType: 's3', bucketName: 'my-bucket' },
     });
+    expect(request).toHaveBeenCalledTimes(1);
+    request.mockRestore();
     // A 400 here would mean our validation incorrectly rejects a valid modelId format.
     expect(response.statusCode).not.toBe(400);
   });

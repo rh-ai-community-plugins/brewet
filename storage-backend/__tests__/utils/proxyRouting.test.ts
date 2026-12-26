@@ -102,6 +102,8 @@ beforeEach(() => {
   config.updateProxyConfig('', '', '');
   for (const list of [proxied, served, resolved]) list.length = 0;
   redirects.clear();
+  // Another test file may have left a connection open, which would be used without a lookup
+  https.globalAgent.destroy();
   jest.spyOn(dns, 'lookup').mockImplementation(((host: string, options: any, callback: any) => {
     resolved.push(host);
     if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
