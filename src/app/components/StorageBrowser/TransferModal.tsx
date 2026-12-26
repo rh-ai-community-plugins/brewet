@@ -704,8 +704,9 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'completed' && (
               <Alert variant="success" title="Transfer completed" isInline className="pf-v6-u-mt-md">
-                {fileCount(progress.completedFiles - skippedFiles.length)} transferred successfully (
-                {formatBytes(progress.loadedBytes)}).
+                {fileCount(progress.completedFiles - skippedFiles.length)} transferred successfully
+                {/* The total includes the skipped files */}
+                {skippedFiles.length === 0 && ` (${formatBytes(progress.loadedBytes)})`}.
                 {skippedFiles.length > 0 &&
                   ` ${fileCount(skippedFiles.length)} skipped, because the name was already taken.`}
               </Alert>

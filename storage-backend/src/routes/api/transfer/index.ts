@@ -132,6 +132,7 @@ function plainReason(failure: StorageFailure): string | undefined {
   if (code === 'EISDIR') return 'it is a folder, or a link to one';
   if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
   if (code === 'ENOTEMPTY') return 'the folder is not empty';
+  if (code === 'ECONNRESET') return 'the connection was interrupted';
   if (name === 'ProtectedPathError') return 'it is, or contains, a storage location';
   return undefined;
 }
@@ -172,7 +173,7 @@ const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', '
  * Gives every error the name of the file. Local storage errors hold absolute paths: they are only
  * logged, and the user gets a plain message instead.
  */
-function withPlainErrors(executor: TransferExecutor): TransferExecutor {
+export function withPlainErrors(executor: TransferExecutor): TransferExecutor {
   return async (file, signal, onProgress) => {
     try {
       await executor(file, signal, onProgress);

@@ -50,6 +50,7 @@ import {
 } from '../../../utils/transferQueue';
 import { destinationKey, StoragePath, withPaths } from '../../../utils/transferPaths';
 import { findExisting, JobWrites, saveStream, writeDestination } from '../../../utils/transferWrites';
+import { withPlainErrors } from '../transfer';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
@@ -1022,7 +1023,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         });
       };
 
-      const jobId = transferQueue.queueJob('huggingface', files, executor, destination);
+      const jobId = transferQueue.queueJob('huggingface', files, withPlainErrors(executor), destination);
 
       return reply.send({
         jobId,

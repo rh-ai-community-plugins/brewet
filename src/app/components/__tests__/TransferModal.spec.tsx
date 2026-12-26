@@ -665,7 +665,8 @@ describe('TransferModal', () => {
       it('should not count skipped files as transferred', async () => {
         const done = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' as const };
         await end({ status: 'completed', completedFiles: 3, failedFiles: 0, files: [done, done, { ...done, result: 'skipped' }] });
-        expect(screen.getByText(/2 files transferred successfully/)).toHaveTextContent('1 file skipped');
+        // Without the size, which would include the skipped file
+        expect(screen.getByText(/2 files transferred successfully/)).toHaveTextContent(/successfully\. 1 file skipped/);
         // Stays open, so that this can be read
         expect(defaultProps.onComplete).not.toHaveBeenCalled();
         expect(transferEmitter.emit).toHaveBeenCalledWith('transfer:completed', expect.objectContaining({ jobId: 'job-e' }));

@@ -418,7 +418,7 @@ describe('Hugging Face import', () => {
       const started = Date.now();
       const job = await t.finished(await startImport(destination));
       expect(Date.now() - started).toBeGreaterThan(250); // Not after the first check without data
-      expect(job).toMatchObject({ status: 'failed', completedFiles: 1, error: 'HuggingFace stopped sending data' });
+      expect(job).toMatchObject({ status: 'failed', completedFiles: 1, error: '"b.bin" was not transferred: HuggingFace stopped sending data' });
       expect(await t.stored()).toEqual({ [`${to}/m/a.bin`]: LARGE, [`${to}/m/b.bin`]: 'OLD' });
     });
 
@@ -455,7 +455,7 @@ describe('Hugging Face import', () => {
     const id = await startImport({ destinationType: 'local', localLocationId: 'local-1' });
     const job = await t.finished(id);
     expect(job).toMatchObject({ status: 'failed', failedFiles: 2 });
-    if (how === 'silent') expect(job.files[0].error).toBe('HuggingFace did not answer in time');
+    if (how === 'silent') expect(job.files[0].error).toBe('"a.bin" was not transferred: HuggingFace did not answer in time');
     expect(await t.stored()).toEqual({});
   });
 });

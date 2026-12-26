@@ -309,7 +309,7 @@ A folder cannot be moved or copied into itself or one of its subfolders.
 
 A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file or folder, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
 
-If somebody changes a file while it is being moved, its source is kept, and the file is listed as copied but changed meanwhile. The copy may hold either version. If the S3 service sends no ETags, Brewet compares size and date instead, and does not notice a change that keeps the size and happens within the same second.
+If somebody changes a file while it is being moved, its source is kept, and the file is listed as copied but changed meanwhile. The copy may hold either version. On a PVC, this also applies when only the permissions or the date of the file change. If the S3 service sends no ETags, Brewet compares size and date instead, and does not notice a change that keeps the size and happens within the same second.
 
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer ends, the Storage Browser file listing refreshes automatically, also if you have closed the modal but not the page.
 
