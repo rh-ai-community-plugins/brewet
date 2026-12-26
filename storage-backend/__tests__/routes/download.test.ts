@@ -117,7 +117,7 @@ async function asUser<T>(action: () => Promise<T>): Promise<T> {
 
 beforeAll(async () => {
   updateS3Config('test', 'test', 'us-east-1', await s3.start(), '');
-  app = Fastify({ maxParamLength: 2048 });
+  app = Fastify({ routerOptions: { maxParamLength: 2048 } });
   await app.register(cors, getCorsConfig());
   await app.register(helmet, { contentSecurityPolicy: false });
   await app.register(multipart);

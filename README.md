@@ -142,7 +142,7 @@ Developing a dashboard plugin requires a **running RHOAI dashboard** connected t
 - **Container-based** (recommended) — Run the dashboard as a container image alongside your plugin dev server.
 - **Source-based** — Clone and run the [odh-dashboard](https://github.com/opendatahub-io/odh-dashboard) from source.
 
-Both methods require Node.js 20+, `oc` CLI access to the cluster, and cluster-admin privileges. Once the environment is running:
+Both methods require Node.js 22+, `oc` CLI access to the cluster, and cluster-admin privileges. Once the environment is running:
 
 ```bash
 npm install              # Install plugin dependencies
