@@ -11,7 +11,7 @@ This guide covers two ways to run the RHOAI Dashboard locally for plugin develop
 
 Both methods require:
 
-- **Node.js 22+** installed (check with `node --version`)
+- **Node.js 22.15+** installed (check with `node --version`)
 - **npm** (comes with Node.js)
 - **`oc` CLI** installed and configured ([install guide](https://docs.openshift.com/container-platform/latest/cli_reference/openshift_cli/getting-started-cli.html))
 - **Access to an OpenShift cluster** with Red Hat OpenShift AI (RHOAI) installed

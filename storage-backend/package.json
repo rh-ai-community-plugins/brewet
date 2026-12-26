@@ -36,8 +36,8 @@
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "@types/node": "^22.20.8",
-    "@typescript-eslint/eslint-plugin": "^7.0.0",
-    "@typescript-eslint/parser": "^7.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "aws-sdk-client-mock": "^4.1.0",
     "eslint": "^8.0.0",
     "jest": "^30.0.0",
