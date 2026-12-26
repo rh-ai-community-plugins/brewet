@@ -68,8 +68,11 @@ const groupMovedFiles = (files: TransferFileJob[]) => ({
   notMoved: files.filter((f) => !f.sourceRemoval),
 });
 
-/** The reason of a failed file contains its name */
-const describeFile = (f: TransferFileJob) => (f.status === 'failed' && f.error) || f.destinationPath;
+const describeFile = (f: TransferFileJob) => {
+  if (f.status !== 'failed' || !f.error) return f.destinationPath;
+  // An older storage backend does not name the file in every message
+  return f.error.includes(f.sourcePath) ? f.error : `"${f.sourcePath}": ${f.error}`;
+};
 
 const FileNames: React.FC<{ title: string; files: TransferFileJob[] }> = ({ title, files }) =>
   files.length > 0 ? (
@@ -356,7 +359,8 @@ const TransferModal: React.FC<TransferModalProps> = ({
         setStep('conflicts');
       } else {
         setStep('progress');
-        startTransfer('overwrite');
+        // Nobody has agreed to replace a file that appears from now on
+        startTransfer('skip');
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -655,7 +659,7 @@ const TransferModal: React.FC<TransferModalProps> = ({
   );
 
   const skippedFiles = useMemo(
-    () => (progress?.files ?? []).filter((f) => f.result === 'skipped' && f.status === 'completed').length,
+    () => (progress?.files ?? []).filter((f) => f.result === 'skipped' && f.status === 'completed'),
     [progress],
   );
 
@@ -764,9 +768,10 @@ const TransferModal: React.FC<TransferModalProps> = ({
 
             {progress.status === 'completed' && (
               <Alert variant="success" title="Transfer completed" isInline className="pf-v6-u-mt-md">
-                {fileCount(progress.completedFiles - skippedFiles)} transferred successfully (
+                {fileCount(progress.completedFiles - skippedFiles.length)} transferred successfully (
                 {formatBytes(progress.loadedBytes)}).
-                {skippedFiles > 0 && ` ${fileCount(skippedFiles)} skipped, because the name was already taken.`}
+                {skippedFiles.length > 0 &&
+                  ` ${fileCount(skippedFiles.length)} skipped, because the name was already taken.`}
               </Alert>
             )}
 
@@ -798,6 +803,9 @@ const TransferModal: React.FC<TransferModalProps> = ({
         {/* Outside the live region, which would read out every name */}
         {progress?.status === 'failed' && progress.failedFiles > 1 && (
           <FileNames title="Failed" files={progress.files.filter((f) => f.status === 'failed')} />
+        )}
+        {(progress?.status === 'failed' || progress?.status === 'completed') && (
+          <FileNames title="Skipped, because the name was already taken" files={skippedFiles} />
         )}
         {progress?.status === 'cancelled' && deleteSource && cleanupState !== 'unsupported' && (
           <>

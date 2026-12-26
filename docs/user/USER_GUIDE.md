@@ -276,6 +276,8 @@ This step only appears if any of the selected files already exist at the destina
 
 With **Skip** and **Rename**, a file is not transferred if Brewet still cannot check whether it exists at the destination.
 
+If this step does not appear, nothing is replaced: a file that appears at the destination after the check is skipped, and listed at the end.
+
 A folder cannot be moved or copied into itself or one of its subfolders.
 
 ![transfer-conflicts.png](img/transfer-conflicts.png)
@@ -284,11 +286,13 @@ A folder cannot be moved or copied into itself or one of its subfolders.
 
 A progress bar shows the number of files transferred and total bytes. The currently transferring file is displayed. If any files fail, a failure count appears, and the reason for each one is shown at the end. A failed file or folder, for example one that Brewet is not allowed to read, stays in its source location, and the other files are still transferred.
 
+If somebody changes a file while it is being moved, its source is kept, and the file is listed as copied but changed meanwhile. The copy may hold either version. If the S3 service sends no ETags, Brewet compares size and date instead, and does not notice a change that keeps the size and happens within the same second.
+
 Click **Cancel Transfer** to stop the process, or close the modal to let the transfer continue in the background. When the transfer ends while the modal is open, the Storage Browser file listing refreshes automatically.
 
 When you cancel a move, files that were already moved stay at the destination, because their source is gone. This transfer does not remove the other files from the source, and copies already made of them are removed from the destination. The dialog lists which files were moved and which were not. If it could not confirm whether a source file was removed, the copy at the destination is kept: check both locations.
 
-When you cancel a copy, the files already copied are removed from the destination. The dialog tells you if some copies could not be removed.
+When you cancel a copy, the files already copied are removed from the destination. The dialog tells you if some copies could not be removed. With an S3 service that sends no ETags, copies stay in S3, because Brewet cannot tell whether somebody has replaced them.
 
 After a cancel, files that were at the destination before are never removed. Files that the transfer had already replaced stay as they are: the earlier version cannot be restored. A copy that was changed since then stays too.
 

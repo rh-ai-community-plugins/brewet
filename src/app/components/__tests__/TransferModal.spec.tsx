@@ -647,6 +647,21 @@ describe('TransferModal', () => {
         expect(screen.getByText(/^x+\.\.\.$/).textContent!.length).toBeLessThan(2100);
       });
 
+      it('should name each failed file, also when the message of an older storage backend does not', async () => {
+        const files = ['a', 'b'].map((name) => ({ ...failed(`dir/${name}`), error: 'AccessDenied' }));
+        await end({ status: 'failed', error: 'AccessDenied', files });
+        const list = within(screen.getByRole('region', { name: 'Failed' })).getAllByRole('listitem');
+        expect(list.map((item) => item.textContent)).toEqual(['"dir/a": AccessDenied', '"dir/b": AccessDenied']);
+      });
+
+      it('should not replace a file that appears after a check without conflicts, and name it', async () => {
+        const taken = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' as const, result: 'skipped' as const };
+        await end({ status: 'failed', files: [taken, failed('b')] });
+        expect(mockService.initiateTransfer.mock.lastCall![1].conflictResolution).toBe('skip');
+        const list = screen.getByRole('region', { name: 'Skipped, because the name was already taken' });
+        expect(within(list).getAllByRole('listitem').map((item) => item.textContent)).toEqual(['a']);
+      });
+
       it('should not count skipped files as transferred', async () => {
         const done = { sourcePath: 'a', destinationPath: 'a', size: 1, loaded: 1, status: 'completed' as const };
         await end({ status: 'completed', completedFiles: 3, failedFiles: 0, files: [done, done, { ...done, result: 'skipped' }] });

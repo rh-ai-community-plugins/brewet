@@ -2,6 +2,7 @@
  * Moves that are cancelled, fail or are cleaned up at any moment. The tests keep real state (stored
  * S3 keys, files in temporary directories) and look at which files are left, not at which calls were made.
  */
+import { createHash } from 'crypto';
 import Fastify, { FastifyInstance } from 'fastify';
 import { mkdtempSync, promises as fs, realpathSync } from 'fs';
 import os from 'os';
@@ -74,6 +75,8 @@ function read(id: string): string {
   return content;
 }
 
+const etag = (content: string) => `"${createHash('md5').update(content).digest('hex')}"`;
+
 beforeAll(async () => {
   app = Fastify();
   app.register(transferRoutes, { prefix: '/api/transfer' });
@@ -100,7 +103,10 @@ beforeEach(async () => {
   await fs.mkdir(path.join(mockRoot, 'two'));
 
   s3Mock.reset();
-  s3Mock.on(HeadObjectCommand).callsFake((i) => ({ ContentLength: read(`${i.Bucket}/${i.Key}`).length }));
+  s3Mock.on(HeadObjectCommand).callsFake((i) => {
+    const content = read(`${i.Bucket}/${i.Key}`);
+    return { ContentLength: content.length, ETag: etag(content) };
+  });
   s3Mock.on(ListObjectsV2Command).callsFake((i) => ({
     Contents: [...objects]
       .filter(([id]) => id.startsWith(`${i.Bucket}/${i.Prefix}`))
@@ -108,16 +114,18 @@ beforeEach(async () => {
   }));
   s3Mock.on(CopyObjectCommand).callsFake((i) =>
     operation(`copy ${i.Bucket}/${i.Key}`, () => {
-      objects.set(`${i.Bucket}/${i.Key}`, read(decodeURIComponent(i.CopySource)));
-      return {};
+      const content = read(decodeURIComponent(i.CopySource));
+      objects.set(`${i.Bucket}/${i.Key}`, content);
+      return { CopyObjectResult: { ETag: etag(content) } };
     }),
   );
   s3Mock.on(PutObjectCommand).callsFake(async (i) => {
     const chunks: Buffer[] = [];
     for await (const chunk of Readable.from(i.Body)) chunks.push(Buffer.from(chunk));
     return operation(`put ${i.Bucket}/${i.Key}`, () => {
-      objects.set(`${i.Bucket}/${i.Key}`, Buffer.concat(chunks).toString());
-      return {};
+      const content = Buffer.concat(chunks).toString();
+      objects.set(`${i.Bucket}/${i.Key}`, content);
+      return { ETag: etag(content) };
     });
   });
   s3Mock.on(GetObjectCommand).callsFake((i) =>

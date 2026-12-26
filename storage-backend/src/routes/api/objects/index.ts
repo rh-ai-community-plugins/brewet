@@ -46,7 +46,7 @@ import {
   TransferJobDestination,
 } from '../../../utils/transferQueue';
 import { destinationKey, StoragePath, withPaths } from '../../../utils/transferPaths';
-import { findExisting, saveStream, writeDestination } from '../../../utils/transferWrites';
+import { findExisting, JobWrites, saveStream, writeDestination } from '../../../utils/transferWrites';
 
 const DEFAULT_MAX_KEYS = 500;
 const MAX_ALLOWED_KEYS = 2000;
@@ -969,6 +969,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         return etag;
       };
 
+      const writes = new JobWrites();
       const executor: TransferExecutor = async (file, signal, onProgress) => {
         const place: StoragePath = {
           type: destination.type,
@@ -982,7 +983,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         // Not while a transfer is moving a file away from, or to, the same path
         await withPaths([key], async () => {
           const existing = await findExisting(place);
-          await writeDestination(file, place, key, signal, { existing, mayReplace: true }, (tempPath) =>
+          await writeDestination(file, place, key, signal, { existing, mayReplace: true, writes }, (tempPath) =>
             importFile(file, signal, onProgress, tempPath),
           );
         });

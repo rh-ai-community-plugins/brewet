@@ -27,14 +27,42 @@ afterEach(() => jest.restoreAllMocks());
 
 const exists = (place: string) => fs.stat(path.join(mockRoot, place)).then(() => true, () => false);
 
-it('names the first errors and counts the others', async () => {
-  const names = Array.from({ length: 300 }, (_, i) => `missing-${i}.txt`);
-  const job = await t.run('local:local-0', 'local:local-1', names);
-  expect(job.failedFiles).toBe(300);
-  expect(job.error).toBe(
-    `${names.slice(0, 5).map((n) => `"${n}" was not transferred: the file was not found`).join('; ')}; and 295 more`,
-  );
-  expect(job.files[299].error).toBe('"missing-299.txt" was not transferred: the file was not found');
+describe('the errors of a transfer', () => {
+  it('give each reason once, with the number of files', async () => {
+    const names = Array.from({ length: 300 }, (_, i) => `missing-${i}.txt`);
+    const job = await t.run('local:local-0', 'local:local-1', names);
+    expect(job.failedFiles).toBe(300);
+    expect(job.error).toBe('"missing-0.txt" was not transferred: the file was not found (and 299 more files)');
+    expect(job.files[299].error).toBe('"missing-299.txt" was not transferred: the file was not found');
+  });
+
+  it.each([
+    ['access refused', { status: 403 }, 'access was denied'],
+    ['another answer', { status: 418 }, 'Failed'],
+  ])('name the file when S3 fails: %s', async (_name, fault, reason) => {
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) {
+      await t.put(`source/${name}`, name);
+      if (name !== 'a.txt') s3.faults[`copy target/${name}`] = fault;
+    }
+    const job = await t.run('s3:source', 's3:target', ['a.txt', 'b.txt', 'c.txt'], { deleteSource: true });
+    expect(job.files.map((f: { error?: string }) => f.error)).toEqual([
+      undefined,
+      expect.stringContaining('"b.txt" was not transferred: '),
+      expect.stringContaining('"c.txt" was not transferred: '),
+    ]);
+    expect(job.error).toContain(reason);
+    expect(job.error).toMatch(/^"b.txt" was not transferred: .* \(and 1 more file\)$/);
+  });
+
+  it('say that it is the destination folder that was removed', async () => {
+    await t.put('source/d/a.txt', 'A');
+    s3.faults['get source/d/a.txt'] = {
+      before: () => fs.rm(path.join(mockRoot, 'two/d'), { recursive: true }),
+    };
+    const job = await t.run('s3:source', 'local:local-1', ['d/a.txt'], { deleteSource: true });
+    expect(job.error).toBe('"d/a.txt" was not transferred: the destination folder was removed meanwhile');
+    expect(await t.stored()).toEqual({ 'source/d/a.txt': 'A' });
+  });
 });
 
 describe('a folder that cannot be read', () => {

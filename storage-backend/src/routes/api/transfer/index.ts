@@ -48,14 +48,17 @@ import {
   withPaths,
 } from '../../../utils/transferPaths';
 import {
-  deleteObjectOnce,
   Existing,
   findExisting,
   findFile,
+  findSource,
   forgetPath,
+  JobWrites,
+  removeUnchangedSource,
   removeWritten,
   saveStream,
   StorageFailure,
+  StoredFile,
   writeDestination,
 } from '../../../utils/transferWrites';
 import { validateBucketName } from '../../../utils/validation';
@@ -123,6 +126,7 @@ const isMissing = ({ code, $metadata }: StorageFailure) =>
 function plainReason(failure: StorageFailure): string | undefined {
   const { name, code, $metadata } = failure;
   const httpStatus = $metadata?.httpStatusCode;
+  if (name === 'NoSuchBucket') return 'the bucket was not found';
   if (isMissing(failure)) return 'the file was not found';
   if (code === 'EISDIR') return 'it is a folder, or a link to one';
   if (code === 'EACCES' || name === 'PermissionError' || httpStatus === 403) return 'access was denied';
@@ -162,18 +166,26 @@ function failedLookup(filePath: string, err?: unknown): SizeLookup {
 
 const LOCAL_PATH_ERRORS = ['PermissionError', 'StorageError', 'SecurityError', 'NotFoundError'];
 
-/** Local storage errors hold absolute paths: log them, and give the user a plain message instead. */
-function withPlainLocalErrors(executor: TransferExecutor): TransferExecutor {
+/**
+ * Gives every error the name of the file. Local storage errors hold absolute paths: they are only
+ * logged, and the user gets a plain message instead.
+ */
+function withPlainErrors(executor: TransferExecutor): TransferExecutor {
   return async (file, signal, onProgress) => {
     try {
       await executor(file, signal, onProgress);
     } catch (err: unknown) {
       const failure = err as StorageFailure;
       const isLocal = failure.path !== undefined || LOCAL_PATH_ERRORS.includes(failure.name ?? '');
-      if ((signal.aborted && !file.sourceRemoval) || !isLocal) throw err;
+      const isNamed = !isLocal && failure.message?.startsWith(`"${file.sourcePath}" `);
+      if ((signal.aborted && !file.sourceRemoval) || err instanceof PathsBusy || isNamed) throw err;
 
       console.warn(`Transfer failed for ${JSON.stringify(file.sourcePath)}: ${JSON.stringify(failure.message)}`);
-      const reason = plainReason(failure) ?? `storage error (${failure.code ?? failure.name})`;
+      const reason =
+        plainReason(failure) ??
+        // The SDK's text for an answer without one
+        ((!isLocal && failure.message !== 'UnknownError' && failure.message) ||
+          `storage error (${failure.code ?? failure.name})`);
       // Only the removal of the source, after the copy, uses these
       const outcome =
         failure.syscall === 'unlink' || failure.syscall === 'rmdir'
@@ -674,19 +686,15 @@ async function isSameLocalFile(a: StoragePath, b: StoragePath): Promise<boolean>
   return !!first && !!second && first.dev === second.dev && first.ino === second.ino;
 }
 
-/** Removes the source of a moved object, and says so if that did not work, or is not known. */
-async function deleteS3Source(bucketName: string, key: string): Promise<void> {
-  try {
-    await deleteObjectOnce(bucketName, key);
-  } catch (err: unknown) {
-    if (err instanceof UnansweredDelete) {
-      throw new UnansweredDelete(`"${key}" was copied, but it is not known whether its source was removed`);
-    }
-    const failure = err as StorageFailure;
-    const reason =
-      plainReason(failure) ?? `storage error (${failure.name ?? failure.$metadata?.httpStatusCode})`;
-    throw new Error(`"${key}" was copied, but its source could not be removed: ${reason}`);
+/** Says that a file was copied, but that the delete of its source did not work, or that this is not known. */
+function describeDeleteFailure(key: string, err: unknown): unknown {
+  if (err instanceof UnansweredDelete) {
+    return new UnansweredDelete(`"${key}" was copied, but it is not known whether its source was removed`);
   }
+  const failure = err as StorageFailure;
+  if (!failure.$metadata) return err;
+  const reason = plainReason(failure) ?? `storage error (${failure.name ?? failure.$metadata.httpStatusCode})`;
+  return new Error(`"${key}" was copied, but its source could not be removed: ${reason}`);
 }
 
 export default async (fastify: FastifyInstance): Promise<void> => {
@@ -776,8 +784,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         ),
       ).then((keys) => new Set(keys)));
 
-    // Two names of one job can lead to the same file, for example a link and its target
-    const writtenTo = new Set<string>();
+    const writes = new JobWrites();
 
     const executor: TransferExecutor = async (file, signal, onProgress) => {
       const originalDestination = file.destinationPath;
@@ -831,6 +838,9 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
       };
       let existing = await lookUp();
+      const source = body.deleteSource
+        ? await retryNetworkOperation(() => findSource(sourceOf(file)), signal).catch(() => undefined)
+        : undefined;
 
       if (file.isFolderMarker) {
         if (ontoItself) {
@@ -855,8 +865,6 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         }
       } else if (existing && sourceType === destType && (await getSourceKeys()).has(key)) {
         throw notTransferred(`it would replace "${file.destinationPath}", which is part of the same transfer`);
-      } else if (writtenTo.has(key)) {
-        throw notTransferred('it would replace another file of this transfer');
       }
 
       if (file.isFolderMarker && destType === 'local') {
@@ -864,7 +872,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
         // Not noted as a result: cleanup leaves empty folders alone
         await fs.mkdir(await resolveLocalPath(destLocationId, place.path), { recursive: true });
       } else if (!file.isFolderMarker || !existing) {
-        await writeDestination(file, place, key, signal, { existing, mayReplace }, async (tempPath) => {
+        await writeDestination(file, place, key, signal, { existing, mayReplace, writes }, async (tempPath) => {
           if (file.isFolderMarker) {
             const { s3Client } = getS3Config();
             const command = new PutObjectCommand({ Bucket: destLocationId, Key: place.path, Body: Buffer.alloc(0) });
@@ -885,33 +893,47 @@ export default async (fastify: FastifyInstance): Promise<void> => {
           file.result = undefined;
           throw notTransferred(`"${file.destinationPath}" has appeared at the destination`);
         }
-        if (!file.isFolderMarker) writtenTo.add(key);
       }
 
       if (body.deleteSource) {
         const removedKey = await entryKey(sourceOf(file));
-        await removeSource(file, signal);
+        await removeSource(file, source, signal);
         forgetPath(removedKey);
       }
     };
 
-    const removeSource = async (file: TransferFileJob, signal: AbortSignal): Promise<void> => {
-      // The content was copied through a link; only the link itself is removed
-      const absPath = sourceType === 'local' ? await validateEntryPath(sourceLocationId, file.sourcePath) : '';
-
-      // Nothing may be awaited between this check and the delete: a cancelled job must not start to
-      // remove another source, since its cleanup may already have run
-      if (signal.aborted) throw new Error('Cancelled');
-      file.sourceRemoval = 'started'; // From now on the destination may be the only copy
+    const removeSource = async (
+      file: TransferFileJob,
+      before: StoredFile | undefined,
+      signal: AbortSignal,
+    ): Promise<void> => {
+      // Runs right before the delete: a cancelled job must not start to remove another source, since
+      // its cleanup may already have run
+      const start = () => {
+        if (signal.aborted) throw new Error('Cancelled');
+        file.sourceRemoval = 'started'; // From now on the destination may be the only copy
+      };
 
       try {
-        if (sourceType === 's3') await deleteS3Source(sourceLocationId, file.sourcePath);
-        else if (file.isFolderMarker) await fs.rmdir(absPath);
-        else await fs.unlink(absPath);
+        if (file.isFolderMarker && sourceType === 'local') {
+          const folder = await validateEntryPath(sourceLocationId, file.sourcePath);
+          start();
+          await fs.rmdir(folder); // Fails if there is something in it by now
+        } else {
+          const outcome = await removeUnchangedSource(sourceOf(file), before, start);
+          if (outcome !== 'removed') {
+            file.sourceRemoval = 'failed'; // Keeps the copy too, which may be the only one of that version
+            throw new Error(
+              outcome === 'changed'
+                ? `"${file.sourcePath}" was copied, but the source changed meanwhile and was kept`
+                : `"${file.sourcePath}" was copied, but its source was kept, because Brewet could not check whether it changed meanwhile`,
+            );
+          }
+        }
         file.sourceRemoval = 'done';
       } catch (err: unknown) {
-        file.sourceRemoval = 'failed';
-        throw err;
+        if (file.sourceRemoval) file.sourceRemoval = 'failed';
+        throw sourceType === 's3' && file.sourceRemoval ? describeDeleteFailure(file.sourcePath, err) : err;
       }
     };
 
@@ -924,7 +946,7 @@ export default async (fastify: FastifyInstance): Promise<void> => {
     const jobId = transferQueue.queueJob(
       transferType,
       files,
-      withPlainLocalErrors(executor),
+      withPlainErrors(executor),
       destination,
     );
 

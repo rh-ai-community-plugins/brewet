@@ -78,12 +78,25 @@ let jobCounter = 0;
 
 const MAX_LISTED_ERRORS = 5;
 
-/** The first few errors and a count; every file has its own in `files`. */
+/** The first few reasons, each once with a count; every file has its own in `files`. */
 function summarizeErrors(failedFiles: TransferFileJob[]): string {
-  const errors = failedFiles.map((f) => f.error).filter(Boolean);
-  const more = errors.length - MAX_LISTED_ERRORS;
-  const listed = errors.slice(0, MAX_LISTED_ERRORS).join('; ');
-  return (more > 0 ? `${listed}; and ${more} more` : listed) || 'Transfer failed';
+  const reasons = new Map<string, { first: string; count: number }>();
+  for (const { sourcePath, error } of failedFiles) {
+    if (!error) continue;
+    const reason = error.replace(`"${sourcePath}"`, '');
+    const known = reasons.get(reason);
+    if (known) known.count++;
+    else reasons.set(reason, { first: error, count: 1 });
+  }
+
+  const files = (n: number) => `${n} more file${n === 1 ? '' : 's'}`;
+  const all = [...reasons.values()];
+  const listed = all
+    .slice(0, MAX_LISTED_ERRORS)
+    .map(({ first, count }) => (count > 1 ? `${first} (and ${files(count - 1)})` : first));
+  const others = all.slice(MAX_LISTED_ERRORS).reduce((sum, { count }) => sum + count, 0);
+  if (others > 0) listed.push(`and ${files(others)}`);
+  return listed.join('; ') || 'Transfer failed';
 }
 
 const JOB_TTL_MS = 60 * 60 * 1000; // 1 hour

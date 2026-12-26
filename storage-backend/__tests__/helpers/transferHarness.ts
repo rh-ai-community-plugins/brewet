@@ -47,6 +47,12 @@ export class ContentS3 {
   received: string[] = [];
   /** What goes wrong, for example { 'delete bucket/key': { status: 504 } } */
   faults: Record<string, Fault> = {};
+  /** Leaves out the ETag in every answer */
+  hasNoEtags = false;
+  /** "bucket/key" to the second in which it was written; 0 if not set */
+  times = new Map<string, number>();
+  /** What a delete with If-Match does */
+  conditionalDelete: 'checked' | 'ignored' | 'refused' = 'checked';
 
   readonly server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -68,18 +74,30 @@ export class ContentS3 {
     const fault = this.faults[`${operation} ${id}`] ?? {};
     await fault.before?.();
 
-    const etag = (content: string) => `"${createHash('md5').update(content).digest('hex')}"`;
+    const etag = (content: string) =>
+      this.hasNoEtags ? '' : `"${createHash('md5').update(content).digest('hex')}"`;
+    const headersOf = (content: string) => (this.hasNoEtags ? {} : { etag: etag(content) });
     const missing = () => res.writeHead(404).end(operation === 'head' ? '' : '<Error><Code>NoSuchKey</Code></Error>');
     let reply: () => unknown = missing;
     const apply = () => {
       const stored = this.objects.get(source ? decodeURIComponent(source).replace(/^\//, '') : id);
-      if (operation === 'delete') {
+      const condition = req.headers['if-match'];
+      if (operation === 'delete' && condition && this.conditionalDelete === 'refused') {
+        reply = () => res.writeHead(501).end('<Error><Code>NotImplemented</Code></Error>');
+      } else if (
+        operation === 'delete' &&
+        condition &&
+        this.conditionalDelete === 'checked' &&
+        condition !== etag(stored ?? '')
+      ) {
+        reply = () => res.writeHead(412).end('<Error><Code>PreconditionFailed</Code></Error>');
+      } else if (operation === 'delete') {
         this.objects.delete(id);
         reply = () => res.writeHead(204).end();
       } else if (operation === 'put') {
         const content = decodeBody(body, req.headers).toString();
         this.objects.set(id, content);
-        reply = () => res.writeHead(200, { etag: etag(content) }).end();
+        reply = () => res.writeHead(200, headersOf(content)).end();
       } else if (operation === 'copy' && stored !== undefined) {
         this.objects.set(id, stored);
         reply = () => res.end(`<CopyObjectResult><ETag>${etag(stored)}</ETag></CopyObjectResult>`);
@@ -94,7 +112,11 @@ export class ContentS3 {
           );
       } else if (stored !== undefined) {
         reply = () => {
-          res.writeHead(200, { 'content-length': stored.length, etag: etag(stored) });
+          res.writeHead(200, {
+            'content-length': stored.length,
+            'last-modified': new Date((this.times.get(id) ?? 0) * 1000).toUTCString(),
+            ...headersOf(stored),
+          });
           if (fault.stall) res.write(stored.slice(0, stored.length / 2));
           else res.end(operation === 'get' ? stored : undefined);
         };
@@ -104,7 +126,7 @@ export class ContentS3 {
     else if (fault.applyAfter < Infinity) setTimeout(apply, fault.applyAfter);
 
     if (fault.cut) res.destroy();
-    else if (fault.status) res.writeHead(fault.status).end('<Error><Code>Failed</Code></Error>');
+    else if (fault.status) res.writeHead(fault.status).end('<Error><Code>Failed</Code><Message>Failed</Message></Error>');
     else reply();
   }
 }
@@ -152,6 +174,9 @@ export class Harness {
     this.s3.objects.clear();
     this.s3.received.length = 0;
     this.s3.faults = {};
+    this.s3.hasNoEtags = false;
+    this.s3.times.clear();
+    this.s3.conditionalDelete = 'checked';
     for (const dir of ['one', 'two']) await fs.rm(path.join(this.root, dir), { recursive: true, force: true });
     await fs.mkdir(path.join(this.root, 'one/nested'), { recursive: true });
     await fs.mkdir(path.join(this.root, 'two'));
